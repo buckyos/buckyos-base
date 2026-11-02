@@ -383,6 +383,25 @@ return report.finish(trusted=report.is_signed)
 
 BNS 先使用可信 owner 绑定；无对象子路径的名字缺省取上级名字，一级用户的 profile 由自己的 owner 根验证。路径型 DID Object 的 controller/Zone/Owner 链须先形成可信绑定，不把截掉对象路径当成信任证明。其它 method 使用自己的可信绑定规则，不能从候选自报字段选信任根。
 
+**Zone 托管签名。** Zone 在运行时为 owner 名字下的子名字生成文档（如群 `did:bns:g1.alice`），但只持有 OOD 设备 key，没有 owner key。普通 JWT 的 header `kid` 指向 expected_owner 以外的 DID（`did:bns:ood1.alice#main_key`）时走托管分支，owner 自签的文档不带 kid：
+
+```python
+zone = expected_owner
+if did.upper_did() != zone or device.upper_did() != zone:
+    return report.invalid("托管签名只适用于 owner 名字的直接子名字和设备名字")
+devices = resolve_did_ex(device, "device", revision=Revision.current(), opts=opts.descend(device, "device"))
+device_doc = devices.select(Revision.current())   # 缺失为 unknown，禁用为 invalid
+if device_doc.owner != zone or not same_zone(device_doc.zone_did, zone) or device_doc.device_type != "ood":
+    return report.invalid("设备不是该 Zone 的 OOD")
+if not verify_jwt_signature(doc, device_doc.get_auth_key(kid)):
+    return report.invalid("签名错误")
+report.is_signed = True
+report.remember(device, device_doc.revision(), role="custody_device")
+return report.finish(trusted=True)
+```
+
+信任链是 owner → owner 签发的 OOD 设备文档 → 子文档，与原生消息、跨 Zone 登录共用的 Zone 托管规则一致（只认逻辑设备名，`did:dev` 签名者不适用）。owner 吊销或替换设备文档后，该设备签的子文档随设备解析失效。bridge 域名上的 HTTPS 只证明 SN，不能代替这条链。
+
 普通文档 exp 按 now 判断；owner 的 exact 在指定时刻、closest 在查询时刻检查历史根材料的 exp，不按今天判旧根过期，也不把历史根当当前根。历史验签材料不是完整的“发布当时合法”证明，当前撤销仍可使子文档无效。
 
 `finish` 的优先级为：已知错误/过期/禁用/撤销 → invalid；缺必要材料 → unknown；否则 trusted → valid。未查询到发布信息本身不阻止普通签名文档有效，但不能据此满足 exact/closest；trust 免签不设置 is_signed。

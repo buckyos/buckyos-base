@@ -16,8 +16,8 @@ use crate::name_client::NameClient;
 use jsonwebtoken::DecodingKey;
 use log::debug;
 use name_lib::{
-    decode_json_from_jwt_with_pk, DIDDocumentTrait, DidDocType, EncodedDocument, NSError, NSResult,
-    OwnerDocument, DID,
+    decode_json_from_jwt_with_pk, DIDDocumentTrait, DeviceDocument, DidDocType, EncodedDocument,
+    NSError, NSResult, OwnerDocument, DID,
 };
 
 impl NameClient {
@@ -299,6 +299,15 @@ impl NameClient {
             report.add_missing("缺少可信 owner 绑定");
             return Ok((report.finish(false), publish_info));
         };
+        let EncodedDocument::Jwt(jwt) = &doc.document else {
+            unreachable!("is_jwt() checked above");
+        };
+        if let Some((device, kid)) = custody_signer(jwt, &expected_owner) {
+            let report = self
+                .verify_zone_custody(did, &expected_owner, jwt, &device, kid.as_deref(), report, opts)
+                .await?;
+            return Ok((report, publish_info));
+        }
         match doc.owner.as_ref() {
             Some(owner) if *owner == expected_owner => {}
             Some(owner) => {
@@ -357,9 +366,6 @@ impl NameClient {
                         ));
                     }
                 };
-                let EncodedDocument::Jwt(jwt) = &doc.document else {
-                    unreachable!("is_jwt() checked above");
-                };
                 if !verify_jwt_signature(jwt, &owner_doc) {
                     return Ok((report.invalid("签名错误"), publish_info));
                 }
@@ -413,6 +419,83 @@ impl NameClient {
         }
         let trusted = report.is_signed;
         Ok((report.finish(trusted), publish_info))
+    }
+
+    /// Zone 托管签名:owner 名字的直接子名字(`g1.alice`)的文档可由该 Zone 的 OOD 签名。
+    /// 信任链是 owner → owner 签发的设备文档(同一 owner、同一 Zone、ood)→ 子文档,
+    /// 与原生消息的 Zone 托管规则一致;设备文档按普通解析递归验证。
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_zone_custody(
+        &self,
+        did: &DID,
+        expected_owner: &DID,
+        jwt: &str,
+        device: &DID,
+        kid: Option<&str>,
+        mut report: VerifyResult,
+        opts: &ResolveOpts,
+    ) -> NSResult<VerifyResult> {
+        let zone = expected_owner;
+        if did.upper_did().as_ref() != Some(zone) {
+            return Ok(report.invalid(format!(
+                "托管签名只适用于 {} 的直接子名字",
+                zone.to_string()
+            )));
+        }
+        if device.upper_did().as_ref() != Some(zone) {
+            return Ok(report.invalid(format!(
+                "签名设备 {} 不是 {} 的设备名字",
+                device.to_string(),
+                zone.to_string()
+            )));
+        }
+        let device_opts = match opts.descend(device, &DidDocType::Device) {
+            Ok(device_opts) => device_opts,
+            Err(err) => {
+                report.add_missing(format!("设备递归不可用: {}", err));
+                return Ok(report.finish(false));
+            }
+        };
+        let current = Revision::current();
+        let devices = self
+            .resolve_did_ex(device, Some(DidDocType::Device), current.clone(), device_opts)
+            .await?;
+        let Some(choice) = devices.select(&current) else {
+            if devices.is_disabled() {
+                return Ok(report.invalid(format!("签名设备 {} 已禁用", device.to_string())));
+            }
+            report.add_missing(format!("签名设备文档: {}", devices.reason()));
+            return Ok(report.finish(false));
+        };
+        let device_doc = match DeviceDocument::decode(&choice.doc, None) {
+            Ok(device_doc) => device_doc,
+            Err(err) => return Ok(report.invalid(format!("签名设备文档无法解析: {}", err))),
+        };
+        let same_zone = device_doc.zone_did.as_ref().map_or(false, |device_zone| {
+            device_zone.to_host_name().eq_ignore_ascii_case(&zone.to_host_name())
+        });
+        if device_doc.owner != *zone || !same_zone || device_doc.device_type != "ood" {
+            return Ok(report.invalid(format!(
+                "设备 {} 不是 {} 的 OOD",
+                device.to_string(),
+                zone.to_string()
+            )));
+        }
+        let Some((key, _)) = device_doc.get_auth_key(kid) else {
+            return Ok(report.invalid(format!("设备 {} 没有签名 key {:?}", device.to_string(), kid)));
+        };
+        if decode_json_from_jwt_with_pk(jwt, &key).is_err() {
+            return Ok(report.invalid("签名错误"));
+        }
+        report.is_signed = true;
+        report.remember_dependency(
+            device,
+            choice.revision.clone(),
+            DependencyRole::CustodyDevice,
+            current,
+            is_simulated(choice),
+        );
+        Ok(report.finish(true))
     }
 
     /// 可信 owner 绑定优先;BNS 无对象子路径的名字缺省取上级名字。其它 method
@@ -518,6 +601,21 @@ fn is_simulated(choice: &super::doc_result::Choice) -> bool {
         .publish_evidence
         .as_ref()
         .map_or(false, |evidence| evidence.simulated)
+}
+
+/// JWT header kid 指向 owner 以外的 DID(`did:bns:ood1.alice#main_key`)时,文档走 Zone
+/// 托管签名;owner 自签的文档不带 kid。
+fn custody_signer(jwt: &str, expected_owner: &DID) -> Option<(DID, Option<String>)> {
+    let kid = jsonwebtoken::decode_header(jwt).ok()?.kid?;
+    let (signer, fragment) = match kid.split_once('#') {
+        Some((signer, fragment)) => (signer, Some(format!("#{}", fragment))),
+        None => (kid.as_str(), None),
+    };
+    if !DID::is_did(signer) {
+        return None;
+    }
+    let signer = DID::from_str(signer).ok()?;
+    (signer != *expected_owner).then_some((signer, fragment))
 }
 
 /// 用签发时 owner 文档的全部 key(默认 + 历史)核验 JWT 签名。

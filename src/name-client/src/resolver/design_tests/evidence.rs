@@ -572,3 +572,67 @@ async fn t06_locker_change_invalidates_documents_verified_through_locked_materia
         after.best.as_ref().map(|b| &b.report)
     );
 }
+
+// ---------- Zone 托管签名 ----------
+
+/// `did:bns:g1.alice` 的 group 文档由 `{device}.{device_zone}` 用 `signer` 签名(kid 指向该
+/// 设备);设备文档由 authority 发布,key 为 K2,声明 owner / Zone 都是 `device_zone`。
+async fn resolve_custody_signed(device: &str, device_zone: &DID, device_type: &str, signer: &TestKey) -> DocResult {
+    use name_lib::{DIDDocumentTrait, DeviceDocument, DidDocType};
+    let fx = Fx::new();
+    fx.publish_default_owner();
+    let device_did = DID::new("bns", &format!("{}.{}", device, device_zone.id));
+    let mut device_doc = DeviceDocument::new(device, K2.x.to_string());
+    device_doc.id = device_did.clone();
+    device_doc.zone_did = Some(device_zone.clone());
+    device_doc.owner = device_zone.clone();
+    device_doc.device_type = device_type.to_string();
+    device_doc.iat = fx.at(60);
+    device_doc.exp = fx.at(EXP * 10);
+    fx.authority.publish(&device_did, &DidDocType::Device, &device_doc.encode(Some(&K1.encoding())).unwrap());
+
+    let child = DID::new("bns", "g1.alice");
+    let group = DidDocType::custom("group");
+    let payload = serde_json::json!({
+        "id": child.to_string(), "entity_type": "group", "owner": owner_did().to_string(),
+        "iat": fx.at(200), "exp": fx.at(EXP),
+    });
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some(format!("{}#main_key", device_did.to_string()));
+    let doc = EncodedDocument::Jwt(jsonwebtoken::encode(&header, &payload, &signer.encoding()).unwrap());
+    fx.authority.script(&child, Some(&group), None, vec![Step::Answer(no_answer("not published"))]);
+    fx.normal.add(&child, &group, &doc);
+    fx.client.resolve_did_ex(&child, Some(group), Revision::current(), fx.opts()).await.unwrap()
+}
+
+/// Zone 托管签名:owner 名字的直接子名字可由该 Zone 的 OOD 签名,经 owner 签发的设备文档
+/// 验证;攻击者 key、其它 Zone 的设备、非 OOD 设备都不能为它签名。
+#[tokio::test]
+async fn zone_custody_lets_the_zone_ood_sign_child_documents() {
+    let signed = resolve_custody_signed("ood1", &owner_did(), "ood", &K2).await;
+    let best = signed.best.as_ref().unwrap_or_else(|| panic!("OOD-signed child document: {}", signed.reason()));
+    assert!(best.report.is_signed);
+    assert!(best
+        .report
+        .dependencies
+        .iter()
+        .any(|d| d.role == DependencyRole::CustodyDevice && d.did == DID::new("bns", "ood1.alice")));
+
+    for (device, zone, device_type, signer, refusal) in [
+        ("ood1", owner_did(), "ood", &KX, "签名错误"),
+        ("node1", owner_did(), "node", &K2, "不是 did:bns:alice 的 OOD"),
+        ("ood1", DID::new("bns", "mallory"), "ood", &K2, "不是 did:bns:alice 的设备名字"),
+    ] {
+        let result = resolve_custody_signed(device, &zone, device_type, signer).await;
+        assert!(
+            result.best.is_none(),
+            "{}.{} ({}) signed by {} must not pass: {:?}",
+            device,
+            zone.id,
+            device_type,
+            signer.name,
+            result.best.as_ref().map(|b| &b.report)
+        );
+        assert!(result.reason().contains(refusal), "{}", result.reason());
+    }
+}

@@ -19,6 +19,8 @@ pub enum Validity {
 pub enum DependencyRole {
     CurrentOwner,
     SigningOwner,
+    /// Zone 托管签名使用的设备文档。
+    CustodyDevice,
 }
 
 /// 验证依赖(第一期只填 owner;`refresh_known_constraints` 遍历它而不是只看 owner)。
@@ -152,9 +154,13 @@ impl VerifyResult {
         query: Revision,
         simulated: bool,
     ) {
+        let doc_type = match role {
+            DependencyRole::CustodyDevice => DidDocType::Device,
+            DependencyRole::CurrentOwner | DependencyRole::SigningOwner => DidDocType::Owner,
+        };
         self.dependencies.push(Dependency {
             did: did.clone(),
-            doc_type: DidDocType::Owner,
+            doc_type,
             revision,
             role,
             query,
