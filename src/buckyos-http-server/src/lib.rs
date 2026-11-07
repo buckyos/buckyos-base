@@ -558,13 +558,13 @@ pub(crate) async fn read_body_with_limit(
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
         if len > max_body_size as u64 {
-            return Err(payload_too_large());
+            return Err(reject_oversized_body(req.into_body()));
         }
     }
 
     let mut body = req.into_body();
     if body.size_hint().lower() > max_body_size as u64 {
-        return Err(payload_too_large());
+        return Err(reject_oversized_body(body));
     }
 
     let mut collected = Vec::new();
@@ -581,13 +581,54 @@ pub(crate) async fn read_body_with_limit(
         };
         if let Some(data) = frame.data_ref() {
             if data.len() > max_body_size - collected.len() {
-                return Err(payload_too_large());
+                return Err(reject_oversized_body(body));
             }
             collected.extend_from_slice(data);
         }
     }
 
     Ok(Bytes::from(collected))
+}
+
+const REJECTED_BODY_DRAIN_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const REJECTED_BODY_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Answers 413 at once and discards the rest of the body in the background.
+/// Without this the connection closes while the client is still writing, and
+/// HTTP/1 clients such as hyper then report the failed write instead of the
+/// 413. The drain is bounded because the request is not authenticated yet;
+/// past the bounds the connection closes as if the body had not been read.
+fn reject_oversized_body(
+    body: BoxBody<Bytes, ServerError>,
+) -> Response<BoxBody<Bytes, ServerError>> {
+    tokio::spawn(drain_body(
+        body,
+        REJECTED_BODY_DRAIN_MAX_BYTES,
+        REJECTED_BODY_DRAIN_TIMEOUT,
+    ));
+    payload_too_large()
+}
+
+async fn drain_body(
+    mut body: BoxBody<Bytes, ServerError>,
+    max_bytes: u64,
+    timeout: std::time::Duration,
+) -> u64 {
+    let mut drained = 0;
+    let _ = tokio::time::timeout(timeout, async {
+        while drained < max_bytes {
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        drained += data.len() as u64;
+                    }
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+    })
+    .await;
+    drained
 }
 
 fn payload_too_large() -> Response<BoxBody<Bytes, ServerError>> {
@@ -894,5 +935,169 @@ mod tests {
             rpc_response.result,
             RPCResult::Failed("Failed due to reason: boom".to_string())
         );
+    }
+
+    struct LimitedRpcServer(usize);
+
+    #[async_trait]
+    impl HttpServer for LimitedRpcServer {
+        async fn serve_request(
+            &self,
+            req: Request<BoxBody<Bytes, ServerError>>,
+            info: StreamInfo,
+        ) -> ServerResult<Response<BoxBody<Bytes, ServerError>>> {
+            serve_http_by_rpc_handler_with_limit(req, info, &ErrorRpcHandler, self.0).await
+        }
+
+        fn id(&self) -> String {
+            "limited-rpc-test".to_string()
+        }
+
+        fn http_version(&self) -> http::Version {
+            http::Version::HTTP_11
+        }
+
+        fn http3_port(&self) -> Option<u16> {
+            None
+        }
+    }
+
+    async fn spawn_limited_rpc_server(limit: usize) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, peer) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = hyper_serve_http1(
+                        Box::new(stream),
+                        Arc::new(LimitedRpcServer(limit)),
+                        StreamInfo::new(peer.to_string()),
+                    )
+                    .await;
+                });
+            }
+        });
+        addr
+    }
+
+    // Both bodies are larger than the socket buffers, so the client is still
+    // writing when the server rejects the request. The tests need a multi-thread
+    // runtime: on one thread the server only runs once the client's write would
+    // block, and the race never happens.
+    const UPLOAD_LARGER_THAN_SOCKET_BUFFERS: usize = 8 * 1024 * 1024;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn krpc_client_gets_413_while_still_uploading_a_rejected_body() {
+        let addr = spawn_limited_rpc_server(1024).await;
+        let client = ::kRPC::kRPC::new(&format!("http://{addr}/kapi/test"), None);
+        let params = json!({ "padding": "a".repeat(UPLOAD_LARGER_THAN_SOCKET_BUFFERS) });
+        for _ in 0..20 {
+            let error = client.call("test", params.clone()).await.unwrap_err();
+            let detail = error
+                .detail()
+                .unwrap_or_else(|| panic!("expected HTTP 413, got: {error}"));
+            assert_eq!(detail.code, "http_error");
+            assert_eq!(detail.data, Some(json!({ "status": 413 })));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn http_client_gets_413_while_still_uploading_a_rejected_chunked_body() {
+        let addr = spawn_limited_rpc_server(1024).await;
+        for _ in 0..20 {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let frame_size = 1024 * 1024;
+            let frames = futures_util::stream::iter(
+                (0..UPLOAD_LARGER_THAN_SOCKET_BUFFERS / frame_size).map(move |_| {
+                    Ok::<_, ServerError>(hyper::body::Frame::data(Bytes::from(vec![
+                        b'a';
+                        frame_size
+                    ])))
+                }),
+            );
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("/kapi/test")
+                .header(http::header::HOST, addr.to_string())
+                .body(BoxBody::new(http_body_util::StreamBody::new(frames)))
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_does_not_wait_for_the_rest_of_the_body() {
+        let body = BoxBody::new(http_body_util::StreamBody::new(
+            futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, ServerError>>(),
+        ));
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/krpc")
+            .header(http::header::CONTENT_LENGTH, 1025)
+            .body(body)
+            .unwrap();
+
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            serve_http_by_rpc_handler_with_limit(
+                request,
+                StreamInfo::new("127.0.0.1:12345".to_string()),
+                &ErrorRpcHandler,
+                1024,
+            ),
+        )
+        .await
+        .expect("the 413 must not wait for the body")
+        .unwrap();
+
+        assert_payload_too_large(response).await;
+    }
+
+    #[tokio::test]
+    async fn drain_reads_a_body_to_its_end() {
+        let frames = futures_util::stream::iter((0..3).map(|_| {
+            Ok::<_, ServerError>(hyper::body::Frame::data(Bytes::from(vec![b'a'; 1024])))
+        }));
+        let drained = drain_body(
+            BoxBody::new(http_body_util::StreamBody::new(frames)),
+            u64::MAX,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(drained, 3 * 1024);
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_byte_bound() {
+        let frames = futures_util::stream::repeat_with(|| {
+            Ok::<_, ServerError>(hyper::body::Frame::data(Bytes::from(vec![b'a'; 1024])))
+        });
+        let drained = drain_body(
+            BoxBody::new(http_body_util::StreamBody::new(frames)),
+            4 * 1024,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(drained, 4 * 1024);
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_time_bound_when_the_client_stalls() {
+        let body = BoxBody::new(http_body_util::StreamBody::new(
+            futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, ServerError>>(),
+        ));
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            drain_body(body, u64::MAX, std::time::Duration::from_millis(20)),
+        )
+        .await
+        .expect("the time bound must end the drain");
+        assert_eq!(drained, 0);
     }
 }
