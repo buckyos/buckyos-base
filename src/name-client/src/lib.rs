@@ -209,6 +209,13 @@ pub async fn resolve_auth_key(did: &DID, kid: Option<&str>) -> NSResult<Decoding
     if let Some(ed25519_auth_key) = did.get_ed25519_auth_key() {
         return ed25519_to_decoding_key(&ed25519_auth_key);
     }
+    // A did:dev has no document to look up: its key is in the id, or it has none.
+    if did.method == "dev" {
+        return Err(NSError::InvalidDID(format!(
+            "{} does not contain a valid Ed25519 key",
+            did.to_string()
+        )));
+    }
     let client = get_name_client().ok_or_else(|| {
         let msg = "Name client not init yet".to_string();
         error!("{}", msg);

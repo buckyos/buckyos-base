@@ -158,29 +158,25 @@ impl DID {
         self.method != "undefined"
     }
 
+    /// The public key a `did:dev` carries. `None` for other methods and for an
+    /// id that is not a base64url Ed25519 key: the id is often untrusted input.
     pub fn get_ed25519_auth_key(&self) -> Option<[u8; 32]> {
-        if self.method == "dev" {
-            let auth_key = URL_SAFE_NO_PAD.decode(self.id.as_str()).unwrap();
-            return Some(auth_key.try_into().unwrap());
+        if self.method != "dev" {
+            return None;
         }
-        None
+        URL_SAFE_NO_PAD.decode(self.id.as_str()).ok()?.try_into().ok()
     }
 
     pub fn get_auth_key(&self) -> Option<(DecodingKey, Jwk)> {
-        if self.method == "dev" {
-            let jwk = json!({
-             "kty": "OKP",
-             "crv": "Ed25519",
-             "x": self.id,
-            });
-            let jwk = serde_json::from_value(jwk);
-            if jwk.is_err() {
-                return None;
-            }
-            let jwk: Jwk = jwk.unwrap();
-            return Some((DecodingKey::from_jwk(&jwk).unwrap(), jwk));
-        }
-        None
+        self.get_ed25519_auth_key()?;
+        let jwk: Jwk = serde_json::from_value(json!({
+         "kty": "OKP",
+         "crv": "Ed25519",
+         "x": self.id,
+        }))
+        .ok()?;
+        let key = DecodingKey::from_jwk(&jwk).ok()?;
+        Some((key, jwk))
     }
 
     pub fn is_named_obj_id(&self) -> bool {
@@ -243,6 +239,11 @@ impl DID {
             if result.is_some() {
                 return Ok(result.unwrap());
             }
+            return Err(NSError::InvalidDID(format!("invalid did {}", did)));
+        }
+        // `did` and `did:method` have no id. The input may be untrusted (DID's
+        // Deserialize comes here), so this must never panic.
+        if parts.len() < 3 {
             return Err(NSError::InvalidDID(format!("invalid did {}", did)));
         }
         let id = parts[2..].join(":");
@@ -895,6 +896,39 @@ mod tests {
             upper("did:dev:5bUuyWLOKyCre9az_IhJVIuOw8bA0gyKjstcYGHbaPE"),
             None
         );
+    }
+
+    // A did:dev is often the first thing an unauthenticated peer sends (RTCP Hello.from_id):
+    // a malformed one means "no key", never a panic.
+    #[test]
+    fn test_did_dev_auth_key_of_a_malformed_id_is_none() {
+        let good_key = [7u8; 32];
+        let good = URL_SAFE_NO_PAD.encode(good_key);
+        let did = DID::new("dev", &good);
+        assert_eq!(did.get_ed25519_auth_key(), Some(good_key));
+        assert_eq!(did.get_auth_key().map(|(_, jwk)| serde_json::to_value(&jwk).unwrap()["x"].clone()), Some(json!(good)));
+
+        let too_short = URL_SAFE_NO_PAD.encode([7u8; 31]);
+        let too_long = URL_SAFE_NO_PAD.encode([7u8; 33]);
+        for id in ["", "!!!", "not base64", "a", "abc=", too_short.as_str(), too_long.as_str()] {
+            let did = DID::from_str(&format!("did:dev:{id}")).unwrap();
+            assert_eq!(did.get_ed25519_auth_key(), None, "{id:?}");
+            assert!(did.get_auth_key().is_none(), "{id:?}");
+        }
+        // Other methods carry no key at all.
+        assert_eq!(DID::new("web", &good).get_ed25519_auth_key(), None);
+        assert!(DID::new("web", &good).get_auth_key().is_none());
+    }
+
+    #[test]
+    fn test_did_from_str_rejects_a_did_without_id() {
+        for bad in ["did", "did:", "did:web"] {
+            assert!(DID::from_str(bad).is_err(), "accepted {bad:?}");
+            // The way untrusted JSON reaches it.
+            assert!(serde_json::from_value::<DID>(json!(bad)).is_err(), "decoded {bad:?}");
+        }
+        // Lenient on purpose: only the strict parsers refuse an empty id.
+        assert_eq!(DID::from_str("did:web:").unwrap().to_string(), "did:web:");
     }
 
     #[test]
