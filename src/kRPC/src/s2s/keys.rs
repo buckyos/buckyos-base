@@ -315,20 +315,39 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_to_x25519_matches_reference_impl() {
-        // 独立实现交叉验证:ed25519_to_curve25519 crate(libsodium 语义)
-        for fill in [1u8, 7, 42, 200] {
+    fn ed25519_to_x25519_matches_libsodium_1_0_18_vectors() {
+        let vectors = [
+            (
+                1u8,
+                "58e86efb75fa4e2c410f46e16de9f6acae1a1703528651b69bc176c088bef36e",
+                "1b1b58dd50ea14b60da17b790cd02754d970c9bab864ebb3c0f3016fe51d3f57",
+            ),
+            (
+                7,
+                "28ad39fefd7fa3e200a9c626eef599e61a2d055c48a8288a4e7e4c4bca392878",
+                "761d88ec830413919dfe9d4d1d56f17e653c8c994082df5b137b90a0ae6edf74",
+            ),
+            (
+                42,
+                "f00a2613bdbcce990d0a124d6fc4bf97319d0cccf3f67a2c3fe575b5b9986452",
+                "55c0506c70233f01c32633ba683b9099c4d4adb209a046c3470b78788ec3c13f",
+            ),
+            (
+                200,
+                "c808b00b98990e94bcd94fcc6ab66720238e70b998c4c3c2824b2e8ae1e2f651",
+                "26f52371004f64a059ec36d560ab0b210cc11338e5856381eaae808f1d6c040c",
+            ),
+        ];
+        for (fill, expected_sk, expected_pk) in vectors {
             let seed = test_seed(fill);
             let key = SecretEd25519Key::from_seed(seed);
             let public = key.public_key();
 
             let ours_sk = key.x25519_static_secret();
-            let reference_sk = ed25519_to_curve25519::ed25519_sk_to_curve25519(seed);
-            assert_eq!(*ours_sk, reference_sk, "sk conversion mismatch");
+            assert_eq!(hex::encode(*ours_sk), expected_sk, "sk conversion mismatch");
 
             let ours_pk = ed25519_pk_to_x25519_pk(&public).unwrap();
-            let reference_pk = ed25519_to_curve25519::ed25519_pk_to_curve25519(public);
-            assert_eq!(ours_pk, reference_pk, "pk conversion mismatch");
+            assert_eq!(hex::encode(ours_pk), expected_pk, "pk conversion mismatch");
         }
     }
 

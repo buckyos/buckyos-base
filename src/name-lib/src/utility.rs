@@ -1,4 +1,5 @@
 use curve25519_dalek::montgomery::MontgomeryPoint;
+use curve25519_dalek::scalar::clamp_integer;
 use ed25519_dalek::{ed25519::signature::SignerMut, SigningKey};
 use jsonwebtoken::jwk::Jwk;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
@@ -517,15 +518,12 @@ pub fn generate_x25519_key_pair() -> (PublicKey, StaticSecret) {
     let mut csprng = OsRng;
     let signing_key: SigningKey = SigningKey::generate(&mut csprng);
 
-    let private_key_bytes = signing_key.to_bytes();
-    let public_key_bytes = signing_key.verifying_key().to_bytes();
+    x25519_key_pair_from_ed25519(&signing_key)
+}
 
-    let x25519_public_key = ed25519_to_curve25519::ed25519_pk_to_curve25519(public_key_bytes);
-    let x25519_private_key = ed25519_to_curve25519::ed25519_sk_to_curve25519(private_key_bytes);
-
-    let x25519_public_key = x25519_dalek::PublicKey::from(x25519_public_key);
-    let x25519_private_key = x25519_dalek::StaticSecret::from(x25519_private_key);
-    //let x25519_private_key = x25519_dalek::EphemeralSecret::from(x25519_private_key);
+fn x25519_key_pair_from_ed25519(signing_key: &SigningKey) -> (PublicKey, StaticSecret) {
+    let x25519_public_key = PublicKey::from(signing_key.verifying_key().to_montgomery().to_bytes());
+    let x25519_private_key = StaticSecret::from(clamp_integer(signing_key.to_scalar_bytes()));
 
     (x25519_public_key, x25519_private_key)
 }
@@ -560,6 +558,25 @@ mod test {
         let mnemonic = generate_buckyos_mnemonic().unwrap();
         assert_eq!(mnemonic.split_whitespace().count(), 12);
         Mnemonic::parse_in_normalized(Language::English, &mnemonic).unwrap();
+    }
+
+    #[test]
+    fn test_ed25519_to_x25519_matches_libsodium_vector() {
+        let signing_key = SigningKey::from_bytes(&[1u8; 32]);
+        let (public_key, private_key) = x25519_key_pair_from_ed25519(&signing_key);
+
+        assert_eq!(
+            hex::encode(private_key.to_bytes()),
+            "58e86efb75fa4e2c410f46e16de9f6acae1a1703528651b69bc176c088bef36e"
+        );
+        assert_eq!(
+            hex::encode(public_key.to_bytes()),
+            "1b1b58dd50ea14b60da17b790cd02754d970c9bab864ebb3c0f3016fe51d3f57"
+        );
+        assert_eq!(
+            PublicKey::from(&private_key).to_bytes(),
+            public_key.to_bytes()
+        );
     }
 
     #[test]
@@ -615,7 +632,8 @@ mod test {
         let private_key = load_raw_private_key(&key_path).unwrap();
         let private_key_der = from_pkcs8(&private_key).unwrap();
 
-        let private_key_x25519 = ed25519_to_curve25519::ed25519_sk_to_curve25519(private_key_der);
+        let private_key_x25519 =
+            clamp_integer(SigningKey::from_bytes(&private_key_der).to_scalar_bytes());
 
         let file_content = std::fs::read_to_string("d:\\temp\\device_key.pem").unwrap();
 
@@ -640,7 +658,10 @@ mod test {
         let sn_did = DID::from_str(did_str).unwrap();
         let sn_public_key = sn_did.get_ed25519_auth_key().unwrap();
         println!("sn_public_key: {:?}", sn_public_key);
-        let sn_x25519_public_key = ed25519_to_curve25519::ed25519_pk_to_curve25519(sn_public_key);
+        let sn_x25519_public_key = ed25519_dalek::VerifyingKey::from_bytes(&sn_public_key)
+            .unwrap()
+            .to_montgomery()
+            .to_bytes();
         println!("sn_x_public_key: {:?}", sn_x25519_public_key);
         let sn_x_public_key = x25519_dalek::PublicKey::from(sn_x25519_public_key);
 
