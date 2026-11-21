@@ -180,24 +180,24 @@ impl DIDObjectClient {
         action_name: &str,
         params: Value,
     ) -> NSResult<ActionResponse> {
-        let endpoint =
-            Self::action_endpoint(&resolved.object_card, &resolved.object_profile, action_name)?;
-        let profile_url = resolved.object_card.profile().ok().map(ToOwned::to_owned);
-        let request = ActionInvocation {
-            method: action_name.to_string(),
-            params,
-            obj: resolved.object_card.object_url().map(ToOwned::to_owned),
-            obj_did: Some(resolved.object_card.id.clone()),
-            observed: Some(ActionObserved {
-                profile: profile_url,
-                ..Default::default()
-            }),
-            idempotency_key: None,
-            confirm_token: None,
-            trace_id: None,
-        };
+        self.invoke_request_from_resolved(
+            resolved,
+            ActionInvocation { method: action_name.into(), params, ..Default::default() },
+        ).await
+    }
 
-        let response = self.post_json(&endpoint, &request, action_name).await?;
+    pub async fn invoke_request_from_resolved(
+        &self,
+        resolved: &ResolvedDIDObject,
+        mut request: ActionInvocation,
+    ) -> NSResult<ActionResponse> {
+        request.validate_for_profile(&resolved.object_profile)?;
+        let endpoint = Self::action_endpoint(&resolved.object_card, &resolved.object_profile, &request.method)?;
+        let profile_url = resolved.object_card.profile().ok().map(ToOwned::to_owned);
+        request.obj = resolved.object_card.object_url().map(ToOwned::to_owned);
+        request.obj_did = Some(resolved.object_card.id.clone());
+        request.observed.get_or_insert_with(ActionObserved::default).profile = profile_url;
+        let response = self.post_json(&endpoint, &request, &request.method).await?;
         let action_response: ActionResponse = serde_json::from_value(response).map_err(|err| {
             NSError::InvalidParam(format!("invalid DID Object action response: {err}"))
         })?;
@@ -498,6 +498,11 @@ mod tests {
                 } else if first_line.starts_with("POST /devices/cam01/methods/query_clip ")
                     && request.contains("\"method\":\"query_clip\"")
                 {
+                    let invocation: ActionInvocation = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(invocation.idempotency_key.as_deref(),Some("clip-1"));
+                    assert_eq!(invocation.confirm_token.as_deref(),Some("confirm-1"));
+                    assert_eq!(invocation.trace_id.as_deref(),Some("trace-1"));
+
                     (
                         "200 OK",
                         json!({
@@ -535,7 +540,11 @@ mod tests {
         assert_eq!(battery, json!(88));
 
         let result = client
-            .invoke_action_from_resolved(&resolved, "query_clip", json!({"mode": "clip"}))
+            .invoke_request_from_resolved(&resolved, ActionInvocation {
+                method: "query_clip".into(), params: json!({"mode": "clip"}),
+                idempotency_key: Some("clip-1".into()), confirm_token: Some("confirm-1".into()),
+                trace_id: Some("trace-1".into()), ..Default::default()
+            })
             .await
             .unwrap();
         assert_eq!(
