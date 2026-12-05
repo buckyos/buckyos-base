@@ -213,6 +213,7 @@ impl JsPkgManager {
                 }
             }
         }
+        pkgs.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(pkgs)
     }
 
