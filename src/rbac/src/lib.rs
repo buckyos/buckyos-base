@@ -16,16 +16,84 @@ mod matcher;
 
 pub use matcher::{matcher_cached_pattern_count, matcher_regex_compile_count};
 
-/// The process enforcer and the model/policy text it was built from.
+/// Single-subject results kept per enforcer. When the table is full it is
+/// emptied as a whole; a Zone's working set is about a thousand triples.
+const RESULT_CACHE_CAPACITY: usize = 4096;
+
+/// A summary line is logged every this many single-subject lookups.
+const RESULT_CACHE_LOG_INTERVAL: u64 = 10_000;
+
+/// `(subject, res_path, op)` exactly as passed to Casbin.
+type ResultKey = (String, String, String);
+
+/// The process enforcer, the model/policy text it was built from and the
+/// single-subject results it has given.
+///
+/// A result depends only on the model, the policy and the triple: the matcher
+/// functions (`keyMatch3`, `keyGet3`, `regexMatch`, `g`) read no clock or
+/// outside state. Installing a new enforcer replaces the whole value, so no
+/// result outlives the policy it was computed from. Evaluation errors are not
+/// cached.
 struct AppliedEnforcer {
     enforcer: Enforcer,
     model: String,
     policy: String,
+    results: HashMap<ResultKey, bool>,
 }
 
 impl AppliedEnforcer {
+    fn new(enforcer: Enforcer, model_str: &str, policy_str: &str) -> Self {
+        Self {
+            enforcer,
+            model: model_str.to_string(),
+            policy: policy_str.to_string(),
+            results: HashMap::new(),
+        }
+    }
+
     fn is_built_from(&self, model_str: &str, policy_str: &str) -> bool {
         self.model == model_str && self.policy == policy_str
+    }
+
+    fn enforce_subject(&mut self, subject: &str, res_path: &str, op_name: &str) -> Option<bool> {
+        let key = (
+            subject.to_string(),
+            res_path.to_string(),
+            op_name.to_string(),
+        );
+        let cached = self.results.get(&key).copied();
+        let result = match cached {
+            Some(allowed) => {
+                RESULT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                Some(allowed)
+            }
+            None => {
+                SUBJECT_EVALUATIONS.fetch_add(1, Ordering::Relaxed);
+                let result = enforce_subject(&self.enforcer, subject, res_path, op_name);
+                if let Some(allowed) = result {
+                    if self.results.len() >= RESULT_CACHE_CAPACITY {
+                        self.results.clear();
+                        RESULT_CACHE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.results.insert(key, allowed);
+                }
+                result
+            }
+        };
+        let lookups = SUBJECT_LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
+        if lookups % RESULT_CACHE_LOG_INTERVAL == 0 {
+            let stats = enforce_stats();
+            info!(
+                "rbac result cache: lookups={}, hits={}, evaluations={}, entries={}, capacity_flushes={}, enforcer_builds={}",
+                stats.lookups,
+                stats.hits,
+                stats.evaluations,
+                self.results.len(),
+                stats.capacity_flushes,
+                enforcer_build_count()
+            );
+        }
+        result
     }
 }
 
@@ -37,6 +105,32 @@ lazy_static! {
 }
 
 static ENFORCER_BUILDS: AtomicU64 = AtomicU64::new(0);
+static SUBJECT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static RESULT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static SUBJECT_EVALUATIONS: AtomicU64 = AtomicU64::new(0);
+static RESULT_CACHE_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// Single-subject lookups since process start. `enforce` makes one per
+/// subject it checks: the app, the user and, when used, the sudo user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnforceStats {
+    pub lookups: u64,
+    /// Lookups answered from the current enforcer's result table.
+    pub hits: u64,
+    /// Lookups that ran Casbin (`lookups - hits`).
+    pub evaluations: u64,
+    /// Times the result table was emptied because it was full.
+    pub capacity_flushes: u64,
+}
+
+pub fn enforce_stats() -> EnforceStats {
+    EnforceStats {
+        lookups: SUBJECT_LOOKUPS.load(Ordering::Relaxed),
+        hits: RESULT_CACHE_HITS.load(Ordering::Relaxed),
+        evaluations: SUBJECT_EVALUATIONS.load(Ordering::Relaxed),
+        capacity_flushes: RESULT_CACHE_FLUSHES.load(Ordering::Relaxed),
+    }
+}
 
 pub enum SudoMode {
     None,
@@ -95,11 +189,7 @@ pub async fn create_enforcer(
     let _build = BUILD_LOCK.lock().await;
     let e = build_enforcer(model_str, policy_str).await?;
     let mut enforcer = SYS_ENFORCE.lock().await;
-    *enforcer = Some(AppliedEnforcer {
-        enforcer: e,
-        model: model_str.to_string(),
-        policy: policy_str.to_string(),
-    });
+    *enforcer = Some(AppliedEnforcer::new(e, model_str, policy_str));
     Ok(())
 }
 
@@ -123,11 +213,7 @@ pub async fn apply_enforcer_policy(
     }
     let e = build_enforcer(model_str, policy_str).await?;
     let mut enforcer = SYS_ENFORCE.lock().await;
-    *enforcer = Some(AppliedEnforcer {
-        enforcer: e,
-        model: model_str.to_string(),
-        policy: policy_str.to_string(),
-    });
+    *enforcer = Some(AppliedEnforcer::new(e, model_str, policy_str));
     info!(
         "rbac enforcer rebuilt for changed policy, model_bytes={}, policy_bytes={}",
         model_str.len(),
@@ -157,18 +243,18 @@ pub async fn enforce(
     op_name: &str,
     sudo: Option<SudoMode>,
 ) -> bool {
-    let applied = SYS_ENFORCE.lock().await;
-    let Some(applied) = applied.as_ref() else {
+    // Held for the whole call: the result table needs no lock of its own.
+    let mut applied = SYS_ENFORCE.lock().await;
+    let Some(applied) = applied.as_mut() else {
         error!("enforcer is not initialized");
         return false;
     };
-    let enforcer = &applied.enforcer;
 
     //let roles = enforcer.get_roles_for_user(userid,None);
     //println!("roles for user {}: {:?}", userid, roles);
     //info!("roles for user {}: {:?}", userid, roles);
 
-    let res2 = enforce_subject(enforcer, appid, res_path, op_name);
+    let res2 = applied.enforce_subject(appid, res_path, op_name);
     if res2.is_none() {
         return false;
     }
@@ -177,16 +263,16 @@ pub async fn enforce(
         return false;
     }
 
-    let res = enforce_subject(enforcer, userid, res_path, op_name);
+    let res = applied.enforce_subject(userid, res_path, op_name);
     if res.is_none() {
         return false;
     }
     let res = res.unwrap();
     if !res {
         let sudo_res = match sudo {
-            Some(SudoMode::Sudo(sudo_userid)) => {
-                enforce_subject(enforcer, &sudo_userid, res_path, op_name).unwrap_or(false)
-            }
+            Some(SudoMode::Sudo(sudo_userid)) => applied
+                .enforce_subject(&sudo_userid, res_path, op_name)
+                .unwrap_or(false),
             _ => false,
         };
         if !sudo_res {

@@ -15,6 +15,7 @@ use s2s::{
     S2S_CONTENT_TYPE, S2S_PATH_PREFIX, S2S_PROBE_API,
 };
 use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -111,8 +112,36 @@ enum ClientTransport {
     },
 }
 
+/// HTTP clients shared by every kRPC session of the process: one for plain
+/// JSON, one with redirects disabled for S2S. Building a `reqwest::Client`
+/// loads the system CA bundle, and a client per session also meant a TCP
+/// connection per call; shared clients keep their connections pooled.
+///
+/// A client carries no credentials: the session token and trace id are in
+/// each request body, and cookies are off. The timeout is set per request.
+fn shared_client(redirects: bool) -> Client {
+    static PLAIN_JSON: OnceLock<Client> = OnceLock::new();
+    static NO_REDIRECTS: OnceLock<Client> = OnceLock::new();
+    let (cell, redirect) = if redirects {
+        (&PLAIN_JSON, reqwest::redirect::Policy::default())
+    } else {
+        (&NO_REDIRECTS, reqwest::redirect::Policy::none())
+    };
+    cell.get_or_init(|| {
+        ClientBuilder::new()
+            //.https_only(true)
+            .tcp_keepalive(Some(Duration::from_secs(60)))
+            .pool_max_idle_per_host(10)
+            .redirect(redirect)
+            .build()
+            .expect("Failed to build reqwest client")
+    })
+    .clone()
+}
+
 pub struct kRPC {
     client: Client,
+    timeout: Duration,
     server_url: String,
     protcol_type: RPCProtoclType,
     seq: RwLock<u64>,
@@ -132,15 +161,13 @@ impl kRPC {
     }
 
     pub fn new_with_timeout(url: &str, token: Option<String>, timeout: Duration) -> Self {
-        let client = ClientBuilder::new()
-            //.https_only(true)
-            .tcp_keepalive(Some(Duration::from_secs(60)))
-            .pool_max_idle_per_host(10)
-            .timeout(timeout)
-            .build()
-            .expect("Failed to build reqwest client");
-
-        Self::build(client, url, token, ClientTransport::PlainJson)
+        Self::build(
+            shared_client(true),
+            timeout,
+            url,
+            token,
+            ClientTransport::PlainJson,
+        )
     }
 
     /// 显式 transport 模式构造(§11.1)。
@@ -198,16 +225,9 @@ impl kRPC {
                     .map_err(|e| RPCErrors::S2sPermanentError(e.to_string()))?;
 
                 // S2S 模式:禁用 redirect(§11.1)
-                let client = ClientBuilder::new()
-                    .tcp_keepalive(Some(Duration::from_secs(60)))
-                    .pool_max_idle_per_host(10)
-                    .timeout(timeout)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("Failed to build reqwest client");
-
                 Ok(Self::build(
-                    client,
+                    shared_client(false),
+                    timeout,
                     url,
                     token,
                     ClientTransport::S2s {
@@ -220,7 +240,13 @@ impl kRPC {
         }
     }
 
-    fn build(client: Client, url: &str, token: Option<String>, transport: ClientTransport) -> Self {
+    fn build(
+        client: Client,
+        timeout: Duration,
+        url: &str,
+        token: Option<String>,
+        transport: ClientTransport,
+    ) -> Self {
         let start = SystemTime::now();
         let since_the_epoch = start
             .duration_since(UNIX_EPOCH)
@@ -229,6 +255,7 @@ impl kRPC {
 
         kRPC {
             client,
+            timeout,
             server_url: url.to_string(),
             protcol_type: RPCProtoclType::HttpPostJson,
             seq: RwLock::new(timestamp_millis),
@@ -336,6 +363,7 @@ impl kRPC {
         let response = self
             .client
             .post(&self.server_url)
+            .timeout(self.timeout)
             .json(request_body)
             .send()
             .await
@@ -403,6 +431,7 @@ impl kRPC {
             let response = match self
                 .client
                 .post(url)
+                .timeout(self.timeout)
                 .headers(header_map)
                 .body(sealed)
                 .send()
@@ -576,6 +605,10 @@ fn map_s2s_error(err: S2sError) -> RPCErrors {
         RPCErrors::S2sTransientError(err.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "shared_client_tests.rs"]
+mod shared_client_tests;
 
 #[cfg(test)]
 mod test {

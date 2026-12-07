@@ -412,7 +412,8 @@ async fn cached_matchers_stop_recompiling_and_allocating() {
     })
     .await;
 
-    // Warm the pattern caches, then measure.
+    // Warm the pattern caches and the result table, then measure: repeated
+    // requests are answered from the table.
     for (user, app, resource, action) in BENCH_REQUESTS {
         rbac::enforce(user, app, resource, action, None).await;
     }
@@ -426,34 +427,280 @@ async fn cached_matchers_stop_recompiling_and_allocating() {
     .await;
     assert_eq!(rbac::matcher_regex_compile_count(), compiles);
 
-    // Distinct request paths are inputs, never cached patterns.
-    for i in 0..2_000 {
-        let inbox = format!("obj://msg-center/inbox/did:web:user{i}.test.buckyos.io");
-        let profile = format!("obj://config/users/user{i}/profile");
-        rbac::enforce("alice", "app:xiaobai.test.buckyos.io", &inbox, "read", None).await;
-        rbac::enforce("alice", "system:control-panel", &profile, "read", None).await;
-    }
+    // Distinct request paths are inputs, never cached patterns. Each of these
+    // requests is new, so both subjects are evaluated.
+    let distinct_paths = 2_000;
+    let evaluated = measure(1, || async {
+        for i in 0..distinct_paths {
+            let inbox = format!("obj://msg-center/inbox/did:web:user{i}.test.buckyos.io");
+            let profile = format!("obj://config/users/user{i}/profile");
+            rbac::enforce("alice", "app:xiaobai.test.buckyos.io", &inbox, "read", None).await;
+            rbac::enforce("alice", "system:control-panel", &profile, "read", None).await;
+        }
+    })
+    .await;
     assert_eq!(rbac::matcher_regex_compile_count(), compiles);
     assert_eq!(rbac::matcher_cached_pattern_count(), patterns);
+    let evaluated_requests = (2 * distinct_paths) as f64;
 
     println!(
-        "casbin built-ins: {:.1} us/request, {:.0} allocs/request, {:.0} KiB/request",
+        "casbin built-ins:            {:.1} us/request, {:.0} allocs/request, {:.0} KiB/request",
         before.seconds * 1e6 / requests,
         before.allocs as f64 / requests,
         before.bytes as f64 / requests / 1024.0
     );
     println!(
-        "cached matchers:  {:.1} us/request, {:.0} allocs/request, {:.1} KiB/request; {} patterns cached, {} regex compiles in total",
-        after.seconds * 1e6 / requests,
-        after.allocs as f64 / requests,
-        after.bytes as f64 / requests / 1024.0,
+        "cached matchers, evaluated:  {:.1} us/request, {:.0} allocs/request, {:.1} KiB/request; {} patterns cached, {} regex compiles in total",
+        evaluated.seconds * 1e6 / evaluated_requests,
+        evaluated.allocs as f64 / evaluated_requests,
+        evaluated.bytes as f64 / evaluated_requests / 1024.0,
         patterns,
         compiles
     );
+    println!(
+        "repeated, from result table: {:.2} us/request, {:.0} allocs/request, {:.2} KiB/request",
+        after.seconds * 1e6 / requests,
+        after.allocs as f64 / requests,
+        after.bytes as f64 / requests / 1024.0
+    );
     assert!(
-        after.bytes * 20 < before.bytes,
+        evaluated.bytes as f64 / evaluated_requests * 20.0 < before.bytes as f64 / requests,
         "{} vs {}",
-        after.bytes,
+        evaluated.bytes,
         before.bytes
     );
+    assert!(after.bytes * 20 < before.bytes, "{} vs {}", after.bytes, before.bytes);
+}
+
+/// `rbac::enforce`'s two-sided check, sudo included, on plain Casbin.
+fn reference_enforce(
+    reference: &Enforcer,
+    user: &str,
+    app: &str,
+    resource: &str,
+    action: &str,
+    sudo_user: Option<&str>,
+) -> bool {
+    let allows = |subject: &str| reference.enforce((subject, resource, action)).unwrap();
+    allows(app) && (allows(user) || sudo_user.is_some_and(|sudo| allows(sudo)))
+}
+
+struct Request {
+    user: &'static str,
+    app: &'static str,
+    resource: &'static str,
+    action: &'static str,
+    sudo_user: Option<&'static str>,
+}
+
+fn result_cache_requests() -> Vec<Request> {
+    let users = ["alice", "bob", "carol", "mallory"];
+    let apps = [
+        "app:notes",
+        "app:unknown",
+        "system:control-panel",
+        "app:xiaobai.test.buckyos.io",
+    ];
+    let resources = [
+        "obj://config/users/alice/profile",
+        "obj://config/users/bob/profile",
+        "obj://config/users/bob/apps/notes/settings",
+        "obj://config/users/carol/apps/notes/settings",
+        "obj://config/users/alice/agents/xiaobai.test.buckyos.io/spec",
+        "obj://config/services/msg-center/info",
+        "obj://msg-center/notify",
+        "obj://msg-center/inbox/did:web:alice.test.buckyos.io",
+    ];
+    let mut requests = Vec::new();
+    for resource in resources {
+        for action in ["read", "write"] {
+            for app in apps {
+                for user in users {
+                    // The same request without and with a sudo session.
+                    for sudo_user in [None, Some("su_alice")] {
+                        requests.push(Request {
+                            user,
+                            app,
+                            resource,
+                            action,
+                            sudo_user,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    requests
+}
+
+/// Plain Casbin's answers, one evaluation per distinct triple (plain Casbin
+/// is slow in debug builds).
+fn reference_results(reference: &Enforcer, requests: &[Request]) -> Vec<bool> {
+    let mut memo = std::collections::HashMap::new();
+    let mut allows = |subject: &str, resource: &str, action: &str| {
+        *memo
+            .entry((subject.to_string(), resource.to_string(), action.to_string()))
+            .or_insert_with(|| reference.enforce((subject, resource, action)).unwrap())
+    };
+    requests
+        .iter()
+        .map(|r| {
+            allows(r.app, r.resource, r.action)
+                && (allows(r.user, r.resource, r.action)
+                    || r.sudo_user
+                        .is_some_and(|sudo| allows(sudo, r.resource, r.action)))
+        })
+        .collect()
+}
+
+/// Runs every request through `rbac::enforce` and checks each answer.
+async fn replay(requests: &[Request], expected: &[bool], phase: &str) {
+    for (r, expected) in requests.iter().zip(expected) {
+        let sudo = r
+            .sudo_user
+            .map(|user| rbac::SudoMode::Sudo(user.to_string()));
+        assert_eq!(
+            rbac::enforce(r.user, r.app, r.resource, r.action, sudo).await,
+            *expected,
+            "{phase}: {} via {} {} {} sudo={:?}",
+            r.user,
+            r.app,
+            r.action,
+            r.resource,
+            r.sudo_user
+        );
+    }
+}
+
+fn tail_without(line: &str) -> String {
+    let tail: Vec<_> = ZONE_TAIL
+        .lines()
+        .filter(|l| l.trim() != line)
+        .collect();
+    assert_ne!(tail.join("\n").trim(), ZONE_TAIL.trim(), "{line} not in tail");
+    tail.join("\n")
+}
+
+/// Request by request, the cached results equal plain Casbin's, across a
+/// grant, a revocation, a removal from a role group and a reload of the same
+/// text, each installed after the previous policy's results were cached.
+#[tokio::test]
+async fn result_cache_follows_every_policy_change() {
+    let _serial = SERIAL.lock().await;
+    let requests = result_cache_requests();
+    let carol_settings = "obj://config/users/carol/apps/notes/settings";
+    let bob_settings = "obj://config/users/bob/apps/notes/settings";
+    let phases = [
+        ("base", policy_with(ZONE_TAIL), true),
+        (
+            "grant carol",
+            policy_with(&format!(
+                "{ZONE_TAIL}\np, carol, {carol_settings}, read|write, allow"
+            )),
+            false,
+        ),
+        // Revokes `app:notes` as an app.
+        ("revoke app:notes", policy_with(&tail_without("g, app:notes, app")), true),
+        ("remove bob from users", policy_with(&tail_without("g, bob, users")), false),
+        ("base again", policy_with(ZONE_TAIL), true),
+    ];
+    // Probes whose answer flips at the given phase.
+    let probes = [
+        ("grant carol", "carol", "app:notes", carol_settings, "write", true),
+        ("revoke app:notes", "bob", "app:notes", bob_settings, "write", false),
+        (
+            "remove bob from users",
+            "bob",
+            "system:control-panel",
+            "obj://config/users/bob/profile",
+            "write",
+            false,
+        ),
+        ("base again", "bob", "app:notes", bob_settings, "write", true),
+    ];
+
+    let mut previous: Option<Vec<bool>> = None;
+    for (phase, policy, via_create) in &phases {
+        let expected = reference_results(&reference_enforcer(policy).await, &requests);
+        if *via_create {
+            rbac::create_enforcer(MODEL, policy).await.unwrap();
+        } else {
+            assert!(rbac::apply_enforcer_policy(MODEL, policy).await.unwrap());
+        }
+        // The first request after the install already has the new answer.
+        for (at, user, app, resource, action, allowed) in probes {
+            if at == *phase {
+                assert_eq!(
+                    rbac::enforce(user, app, resource, action, None).await,
+                    allowed,
+                    "{phase}: {user} via {app} {action} {resource}"
+                );
+            }
+        }
+
+        let first_pass = rbac::enforce_stats();
+        replay(&requests, &expected, phase).await;
+        let second_pass = rbac::enforce_stats();
+        assert!(second_pass.evaluations > first_pass.evaluations, "{phase}");
+        // Same requests again: every answer comes from the table and is still
+        // the reference answer.
+        replay(&requests, &expected, phase).await;
+        let done = rbac::enforce_stats();
+        assert_eq!(done.evaluations, second_pass.evaluations, "{phase}");
+        assert_eq!(
+            done.hits - second_pass.hits,
+            done.lookups - second_pass.lookups,
+            "{phase}"
+        );
+
+        if let Some(previous) = previous {
+            let changed = previous.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            assert!(changed > 0, "{phase} changed no answer");
+        }
+        // Reading back the installed text keeps the table.
+        assert!(!rbac::apply_enforcer_policy(MODEL, policy).await.unwrap());
+        replay(&requests, &expected, phase).await;
+        assert_eq!(rbac::enforce_stats().evaluations, done.evaluations);
+        previous = Some(expected);
+    }
+}
+
+/// Distinct paths fill the table; a full table is emptied, so it never grows
+/// past the bound, and answers stay those of plain Casbin.
+#[tokio::test]
+async fn result_cache_is_bounded() {
+    let _serial = SERIAL.lock().await;
+    let policy = policy_with(ZONE_TAIL);
+    let reference = reference_enforcer(&policy).await;
+    rbac::create_enforcer(MODEL, &policy).await.unwrap();
+    let start = rbac::enforce_stats();
+    let app = "app:xiaobai.test.buckyos.io";
+    let inbox = |i: usize| format!("obj://msg-center/inbox/did:web:user{i}.test.buckyos.io");
+    let paths = 5_000;
+    for i in 0..paths {
+        let path = inbox(i);
+        let allowed = rbac::enforce("alice", app, &path, "read", None).await;
+        if i % 97 == 0 {
+            assert_eq!(
+                allowed,
+                reference_enforce(&reference, "alice", app, &path, "read", None)
+            );
+        }
+    }
+    let filled = rbac::enforce_stats();
+    // Two distinct subjects per path, all new: every lookup evaluated.
+    let evaluations = filled.evaluations - start.evaluations;
+    assert_eq!(evaluations, 2 * paths as u64);
+    assert_eq!(filled.hits, start.hits);
+    // Insert n into an empty table of capacity c: (n - 1) / c flushes.
+    assert_eq!(
+        filled.capacity_flushes - start.capacity_flushes,
+        (evaluations - 1) / 4096
+    );
+
+    // The newest path is still cached, the oldest was flushed.
+    assert!(rbac::enforce("alice", app, &inbox(paths - 1), "read", None).await);
+    assert_eq!(rbac::enforce_stats().evaluations, filled.evaluations);
+    assert!(rbac::enforce("alice", app, &inbox(0), "read", None).await);
+    assert_eq!(rbac::enforce_stats().evaluations, filled.evaluations + 2);
 }
