@@ -686,6 +686,13 @@ impl IdentityRoots {
         })?;
         let metadata: X509Metadata = serde_json::from_str(&content)
             .map_err(|err| NSError::InvalidParam(format!("invalid x509 metadata json: {err}")))?;
+        if metadata.schema.as_deref() != Some(X509_METADATA_SCHEMA) {
+            return Err(NSError::InvalidParam(format!(
+                "unsupported x509 metadata schema in {}: found {}, expected {X509_METADATA_SCHEMA}",
+                meta_match.path.display(),
+                metadata.schema.as_deref().unwrap_or("none")
+            )));
+        }
         Ok(metadata)
     }
 
@@ -1201,12 +1208,11 @@ struct RawKeyRef {
 
 impl RawKeyRef {
     fn into_keyref(self, roots: &IdentityRoots, base_dir: Option<&Path>) -> NSResult<KeyRef> {
-        if let Some(schema) = self.schema.as_ref() {
-            if schema != IDENTITY_KEYREF_SCHEMA {
-                return Err(NSError::InvalidParam(format!(
-                    "unsupported keyref schema: {schema}"
-                )));
-            }
+        if self.schema.as_deref() != Some(IDENTITY_KEYREF_SCHEMA) {
+            return Err(NSError::InvalidParam(format!(
+                "unsupported keyref schema: found {}, expected {IDENTITY_KEYREF_SCHEMA}",
+                self.schema.as_deref().unwrap_or("none")
+            )));
         }
         if let Some(kind) = self.kind.as_ref() {
             if kind != "key" {

@@ -760,3 +760,72 @@ fn public_only_material_is_not_a_usable_local_identity() {
         .to_string()
         .contains("authentication private key"));
 }
+
+#[test]
+fn keyref_without_the_current_schema_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = roots(&tmp);
+    let keyref_dir = roots.security_dir("node1.example.com").unwrap();
+    fs::create_dir_all(&keyref_dir).unwrap();
+    let keyref_path = keyref_dir.join("server.keyref.json");
+    let mut keyref = json!({
+        "kind": "key",
+        "did": "did:web:node1.example.com",
+        "usage": "server",
+        "algorithm": "P-256",
+        "public_key_fingerprint": "sha256:test",
+        "mode": "file",
+        "exportable": true,
+        "ref": { "type": "file", "path": "server.private.pem" }
+    });
+
+    for (schema, found) in [
+        (None, "found none"),
+        (Some("buckyos.identity.keyref.v0"), "found buckyos.identity.keyref.v0"),
+    ] {
+        if let Some(schema) = schema {
+            keyref["schema"] = json!(schema);
+        }
+        fs::write(&keyref_path, keyref.to_string()).unwrap();
+        let err = roots.load_keyref(&keyref_path).unwrap_err().to_string();
+        assert!(err.contains("unsupported keyref schema"), "{err}");
+        assert!(err.contains(found), "{err}");
+    }
+}
+
+#[test]
+fn x509_metadata_without_the_current_schema_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = roots(&tmp);
+    let public_dir = roots.public_dir("node1.example.com").unwrap();
+    fs::create_dir_all(&public_dir).unwrap();
+    let mut metadata = json!({
+        "did": "did:web:node1.example.com",
+        "raw_host_uri": "node1.example.com",
+        "dir_name": "node1.example.com",
+        "usage": "server"
+    });
+
+    for (schema, found) in [
+        (None, "found none"),
+        (
+            Some("buckyos.identity.x509.metadata.v0"),
+            "found buckyos.identity.x509.metadata.v0",
+        ),
+    ] {
+        if let Some(schema) = schema {
+            metadata["schema"] = json!(schema);
+        }
+        fs::write(public_dir.join("server.meta.json"), metadata.to_string()).unwrap();
+        let err = roots
+            .parse_x509_metadata("node1.example.com", IdentityUsage::Server)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported x509 metadata schema"), "{err}");
+        assert!(err.contains(found), "{err}");
+        let status = roots
+            .check_x509_local_status("node1.example.com", IdentityUsage::Server)
+            .unwrap();
+        assert!(!status.locally_usable);
+    }
+}

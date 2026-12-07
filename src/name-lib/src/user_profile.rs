@@ -456,14 +456,12 @@ impl UserProfile {
 /// Local-only superset of UserProfile. Do not publish it as a DID document.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct UserPrivateProfile {
-    #[serde(alias = "id")]
     pub did: DID,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
-    #[serde(alias = "displayName")]
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
@@ -881,5 +879,20 @@ mod tests {
         assert!(public_profile.links.is_empty());
         assert!(public_profile.public_contacts.contains_key("email"));
         assert!(!public_profile.extra.contains_key("pronouns"));
+    }
+
+    #[test]
+    fn only_the_published_profile_accepts_alternate_field_names() {
+        let stored = json!({ "id": "did:bns:alice", "displayName": "Alice" });
+
+        let public_profile: UserProfile = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(public_profile.did, DID::new("bns", "alice"));
+        assert_eq!(public_profile.display_name.as_deref(), Some("Alice"));
+
+        assert!(serde_json::from_value::<UserPrivateProfile>(stored).is_err());
+        let private_profile: UserPrivateProfile =
+            serde_json::from_value(json!({ "did": "did:bns:alice", "displayName": "Alice" }))
+                .unwrap();
+        assert_eq!(private_profile.display_name, None);
     }
 }

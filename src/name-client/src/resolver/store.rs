@@ -11,7 +11,7 @@
 //! - `results/{scope}/{did_filename}.{doc_type}.json`:结果文件,只有 name-client
 //!   特权进程可写(目录权限由部署保证);
 //! - `unverified/`:收件箱。其它本机进程投递候选只能放到这里,文件名
-//!   `{did_filename}.doc.json`(旧协议)或 `{did_filename}.{doc_type}.doc.json`;
+//!   `{did_filename}.{doc_type}.doc.json`;
 //!   收件箱里的文档一律按 `Source::normal()` 进入 candidates;
 //! - 查询回答缓存与 receipt 只在进程内存中,不落盘。
 
@@ -266,34 +266,28 @@ impl DocStore {
 
     // ---------- 收件箱 ----------
 
-    /// 读取收件箱中投递给 `(did, doc_type)` 的候选。旧协议文件名不带 doc_type,
-    /// 由调用方按 body 内容判断是否匹配(`DocResult::commit` 会检查身份与类型)。
+    /// 读取收件箱中投递给 `(did, doc_type)` 的候选。
     pub fn collect_inbox(&self, did: &DID, doc_type: &DidDocType) -> Vec<InboxDocument> {
         let mut found = Vec::new();
-        let filename = did.to_filename();
+        let name = format!("{}.{}.doc.json", did.to_filename(), doc_type.as_str());
         for dir in &self.inbox_dirs {
-            for name in [
-                format!("{}.{}.doc.json", filename, doc_type.as_str()),
-                format!("{}.doc.json", filename),
-            ] {
-                let path = dir.join(&name);
-                let Ok(content) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(document) = EncodedDocument::from_str(content.trim().to_string()) else {
-                    warn!("inbox file {} is not a DID document", path.display());
-                    continue;
-                };
-                let source = fs::read_to_string(dir.join(name.replace(".doc.json", ".meta.json")))
-                    .ok()
-                    .and_then(|meta| serde_json::from_str::<serde_json::Value>(&meta).ok())
-                    .and_then(|meta| meta.get("source").and_then(|s| s.as_str()).map(String::from))
-                    .unwrap_or_else(|| "inbox".to_string());
-                found.push(InboxDocument {
-                    document,
-                    source: format!("inbox:{}", source),
-                });
-            }
+            let path = dir.join(&name);
+            let Ok(content) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(document) = EncodedDocument::from_str(content.trim().to_string()) else {
+                warn!("inbox file {} is not a DID document", path.display());
+                continue;
+            };
+            let source = fs::read_to_string(dir.join(name.replace(".doc.json", ".meta.json")))
+                .ok()
+                .and_then(|meta| serde_json::from_str::<serde_json::Value>(&meta).ok())
+                .and_then(|meta| meta.get("source").and_then(|s| s.as_str()).map(String::from))
+                .unwrap_or_else(|| "inbox".to_string());
+            found.push(InboxDocument {
+                document,
+                source: format!("inbox:{}", source),
+            });
         }
         found
     }
@@ -459,13 +453,13 @@ mod tests {
             doc.to_string(),
         )
         .unwrap();
-        let found = store.collect_inbox(&did(), &DidDocType::Zone);
-        assert_eq!(found.len(), 1);
-        assert!(found[0].source.starts_with("inbox"));
+        assert!(store.collect_inbox(&did(), &DidDocType::Zone).is_empty());
         store
             .write_inbox(&did(), &DidDocType::Zone, &doc, "push")
             .unwrap();
-        assert_eq!(store.collect_inbox(&did(), &DidDocType::Zone).len(), 2);
+        let found = store.collect_inbox(&did(), &DidDocType::Zone);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source, "inbox:push");
     }
 
     #[test]
