@@ -493,7 +493,7 @@ def on_rtcp_hello(hello, caller_opts=None):
 
 Info 不走普通 DID Document 验签/发布，由 Zone locker 提供 Zone 内共享。用户 profile 可分别解析 owner/profile 后在应用层按 iat 合并字段，不改变各文档的验证依据。
 
-AppDoc 使用 DID Document 的 JSON/JWT 两种形式和 iat 版本规则：普通来源用 JWT，可信来源可用无签名 JSON。后续迁移要同步 AppDoc/PIKG 的生成、发布、读取和验签，不在 resolver 内增加独立 `AppDocSignatureEnvelope` 适配层。
+AppDoc 使用 DID Document 的 JSON/JWT 两种形式和 iat 版本规则：普通来源用 JWT，可信来源可用无签名 JSON。AppDoc 没有 `id`，主体写在 `did` 字段，解析器在没有 `id` 时把 `did` 当作文档主体（同样要求与查询的 DID 一致）。后续迁移要同步 AppDoc/PIKG 的生成、发布、读取和验签，不在 resolver 内增加独立 `AppDocSignatureEnvelope` 适配层。
 
 产品刷新口径为常规缓存窗口约 30 秒；无缓存首次查询可立即看到新版本，离线不承诺 30 秒。安装器区分无法确认有效性、latest、best、已发布历史版本、未确认发布的历史版本；过期、撤销、未完成检查单独显示。安装策略可以允许用户强制安装，但不修改验证事实；升级按 iat 判断。测试环境可通过 locker 改 Owner/root 或模拟发布，配置变化使相关验证缓存重判。
 

@@ -605,6 +605,47 @@ async fn resolve_custody_signed(device: &str, device_zone: &DID, device_type: &s
     fx.client.resolve_did_ex(&child, Some(group), Revision::current(), fx.opts()).await.unwrap()
 }
 
+/// 普通来源的 AppDoc(主体写在 `did`,没有 `id`,版本由 exp 推出)由 Zone 的 OOD 托管签名:
+/// `did` 就是文档主体,验签通过;`did` 指向别的名字的文档不能冒充请求的名字。
+#[tokio::test]
+async fn zone_custody_signs_app_documents_named_by_did() {
+    use name_lib::{DIDDocumentTrait, DeviceDocument, DidDocType};
+    let app = DidDocType::custom("app");
+    let child = DID::new("bns", "notes.alice");
+    for (declared, expect_pass) in [(child.clone(), true), (DID::new("bns", "other.alice"), false)] {
+        let fx = Fx::new();
+        fx.publish_default_owner();
+        let device_did = DID::new("bns", "ood1.alice");
+        let mut device_doc = DeviceDocument::new("ood1", K2.x.to_string());
+        device_doc.id = device_did.clone();
+        device_doc.zone_did = Some(owner_did());
+        device_doc.owner = owner_did();
+        device_doc.device_type = "ood".to_string();
+        device_doc.iat = fx.at(60);
+        device_doc.exp = fx.at(EXP * 10);
+        fx.authority.publish(&device_did, &DidDocType::Device, &device_doc.encode(Some(&K1.encoding())).unwrap());
+
+        let payload = serde_json::json!({
+            "did": declared.to_string(), "doc_type": "app", "owner": owner_did().to_string(),
+            "version": "0.1.0", "exp": fx.at(200) + name_lib::DEFAULT_EXPIRE_TIME,
+        });
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some(format!("{}#main_key", device_did.to_string()));
+        let doc = EncodedDocument::Jwt(jsonwebtoken::encode(&header, &payload, &K2.encoding()).unwrap());
+        fx.authority.script(&child, Some(&app), None, vec![Step::Answer(no_answer("not published"))]);
+        fx.normal.add(&child, &app, &doc);
+        let result = fx.client.resolve_did_ex(&child, Some(app.clone()), Revision::current(), fx.opts()).await.unwrap();
+        if expect_pass {
+            let best = result.best.as_ref().unwrap_or_else(|| panic!("OOD-signed AppDoc: {}", result.reason()));
+            assert!(best.report.is_signed);
+            assert_eq!(best.revision.iat, fx.at(200), "version derived from exp");
+        } else {
+            assert!(result.best.is_none(), "AppDoc of {} answered for {}", declared.to_string(), child.to_string());
+            assert!(result.reason().contains("does not match requested"), "{}", result.reason());
+        }
+    }
+}
+
 /// Zone 托管签名:owner 名字的直接子名字可由该 Zone 的 OOD 签名,经 owner 签发的设备文档
 /// 验证;攻击者 key、其它 Zone 的设备、非 OOD 设备都不能为它签名。
 #[tokio::test]

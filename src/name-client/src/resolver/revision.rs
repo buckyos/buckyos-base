@@ -234,8 +234,11 @@ impl ParsedDocument {
 
         let mut parsed = Self {
             document: document.clone(),
+            // 文档主体:DID Document 的 `id`;BuckyOS 内容对象(AppDoc 等)用 `did` 字段命名主体
+            // (协议 §8.3:AppDoc 按 DID Document 规则从普通来源以 JWT 发布)。
             id: claims
                 .get("id")
+                .or_else(|| claims.get("did"))
                 .and_then(|v| v.as_str())
                 .and_then(|s| DID::from_str(s).ok()),
             doc_type: None,
