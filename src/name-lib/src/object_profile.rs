@@ -825,7 +825,7 @@ mod tests {
                         "required": ["mode"]
                     },
                     "output": {
-                        "$ref": "https://buckyos.org/schemas/media-resource-descriptor@1"
+                        "$ref": "https://ndn.buckyos.org/schemas/media-resource-descriptor/v0.json"
                     },
                     "forms": [
                         {

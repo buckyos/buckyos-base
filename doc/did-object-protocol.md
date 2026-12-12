@@ -483,7 +483,7 @@ v1 examples use TD-style JSON documents with WoT-compatible fields. Runtime v1 �
         "required": ["mode"]
       },
       "output": {
-        "$ref": "https://buckyos.org/schemas/media-resource-descriptor@1"
+        "$ref": "https://ndn.buckyos.org/schemas/media-resource-descriptor/v0.json"
       },
       "forms": [
         {
@@ -686,7 +686,7 @@ MAY 提供：
   ],
   "properties": {
     "index_schema": {
-      "$ref": "https://buckyos.org/schemas/index-schema@1",
+      "$ref": "https://ndn.buckyos.org/schemas/index-schema/v0.json",
       "readOnly": true,
       "forms": [
         {
@@ -700,10 +700,10 @@ MAY 提供：
   "actions": {
     "query": {
       "input": {
-        "$ref": "https://buckyos.org/schemas/index-query@1"
+        "$ref": "https://ndn.buckyos.org/schemas/index-query/v0.json"
       },
       "output": {
-        "$ref": "https://buckyos.org/schemas/index-page@1"
+        "$ref": "https://ndn.buckyos.org/schemas/index-page/v0.json"
       },
       "forms": [
         {
@@ -719,10 +719,10 @@ MAY 提供：
     },
     "page": {
       "input": {
-        "$ref": "https://buckyos.org/schemas/page-request@1"
+        "$ref": "https://ndn.buckyos.org/schemas/page-request/v0.json"
       },
       "output": {
-        "$ref": "https://buckyos.org/schemas/index-page@1"
+        "$ref": "https://ndn.buckyos.org/schemas/index-page/v0.json"
       },
       "forms": [
         {
@@ -740,7 +740,7 @@ MAY 提供：
   "events": {
     "changed": {
       "data": {
-        "$ref": "https://buckyos.org/schemas/index-changed-event@1"
+        "$ref": "https://ndn.buckyos.org/schemas/index-changed-event/v0.json"
       },
       "forms": [
         {
