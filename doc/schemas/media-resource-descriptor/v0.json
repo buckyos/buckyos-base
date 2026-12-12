@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ndn.buckyos.org/schemas/media-resource-descriptor/v0.json",
+  "title": "Media Resource Descriptor",
+  "description": "Describes how to access media returned by a DID Object action, as defined in section 13.1 of the BuckyOS DID Object Protocol.",
+  "type": "object",
+  "required": ["media_type", "transport", "href", "content_type", "realtime", "seekable"],
+  "properties": {
+    "media_type": { "enum": ["video", "audio", "image"] },
+    "transport": { "enum": ["http-media", "hls", "dash", "webrtc-whep"] },
+    "href": { "type": "string", "format": "uri-reference", "minLength": 1 },
+    "content_type": { "type": "string", "minLength": 1 },
+    "realtime": { "type": "boolean" },
+    "seekable": { "type": "boolean" },
+    "expires_at": { "type": "string", "format": "date-time" }
+  }
+}
