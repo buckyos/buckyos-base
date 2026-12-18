@@ -6,7 +6,7 @@ use buckyos_kit::AsyncStream;
 use http_body_util::combinators::BoxBody;
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
@@ -43,7 +43,8 @@ impl HttpServer for Router {
         let path = req.uri().path().to_string();
         let routes = self.routes.read().unwrap().clone();
         let src_addr = info.src_addr.as_deref().unwrap_or("unknown");
-        info!("{}=>{} {}", src_addr, req.method(), path);
+        // One line per request in every service: debug only. Handlers log what they do.
+        debug!("{}=>{} {}", src_addr, req.method(), path);
 
         for (prefix, server) in routes {
             debug!("try match router: {}", prefix);
@@ -53,6 +54,7 @@ impl HttpServer for Router {
             }
         }
 
+        warn!("{}=>{} {}: no router found", src_addr, req.method(), path);
         http::Response::builder()
             .status(http::StatusCode::NOT_FOUND)
             .body(
