@@ -249,8 +249,7 @@ async fn test_html_revalidates_for_index_and_fallback_paths() {
         }
 
         let response =
-            request_dir_server(server.clone(), &uri, &[("range", "bytes=0-6".to_string())])
-                .await;
+            request_dir_server(server.clone(), &uri, &[("range", "bytes=0-6".to_string())]).await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
         assert_eq!(
@@ -371,6 +370,170 @@ async fn test_archive_mtime_does_not_validate_stale_content() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn packaged_files_revalidate_by_snapshot_and_resolved_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for package in ["a", "b"] {
+        let dir = root.join(package);
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["index.html", "scene.js", "home.png"] {
+            let path = dir.join(name);
+            std::fs::write(&path, package).unwrap();
+            if name != "scene.js" {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH)
+                    .unwrap();
+            }
+        }
+    }
+    let server = |package: &str| {
+        DirServer::builder()
+            .id("app")
+            .root_path(root.join(package))
+            .etag_namespace(package)
+            .cache_control("no-cache")
+            .fallback_file("index.html")
+    };
+    let a = Arc::new(server("a").build().await.unwrap());
+    let restarted = Arc::new(server("a").build().await.unwrap());
+    let b = Arc::new(server("b").build().await.unwrap());
+    let mut tags = std::collections::HashSet::new();
+    for uri in ["/", "/scene.js", "/home.png"] {
+        let first = send_dir_request(a.clone(), "GET", uri, &[]).await;
+        let tag = header(&first, "etag").unwrap().to_owned();
+        assert!(tag.starts_with("W/\""));
+        assert!(tags.insert(tag.clone()));
+        assert_eq!(header(&first, "last-modified"), None);
+        assert_eq!(body_of(first).await, b"a");
+        let condition = [("if-none-match", tag.clone())];
+        for method in ["GET", "HEAD"] {
+            let hit = send_dir_request(restarted.clone(), method, uri, &condition).await;
+            assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(header(&hit, "etag"), Some(tag.as_str()));
+            assert_eq!(header(&hit, "cache-control"), Some("no-cache"));
+            assert!(body_of(hit).await.is_empty());
+        }
+        let upgraded = send_dir_request(b.clone(), "GET", uri, &condition).await;
+        assert_eq!(upgraded.status(), StatusCode::OK);
+        let new_tag = header(&upgraded, "etag").unwrap().to_owned();
+        assert_ne!(tag, new_tag);
+        assert_eq!(body_of(upgraded).await, b"b");
+        let rolled_back =
+            send_dir_request(a.clone(), "GET", uri, &[("if-none-match", new_tag)]).await;
+        assert_eq!(rolled_back.status(), StatusCode::OK);
+        assert_eq!(header(&rolled_back, "etag"), Some(tag.as_str()));
+        assert_eq!(body_of(rolled_back).await, b"a");
+        if uri == "/" {
+            for alias in ["/index.html?reload", "/missing"] {
+                let hit = send_dir_request(a.clone(), "GET", alias, &condition).await;
+                assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+            }
+        }
+    }
+    let modified = std::fs::metadata(root.join("b/scene.js"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let dates = [("if-modified-since", httpdate::fmt_http_date(modified))];
+    let stale = send_dir_request(b, "GET", "/scene.js", &dates).await;
+    assert_eq!(stale.status(), StatusCode::OK);
+    let disabled = Arc::new(server("a").etag(false).build().await.unwrap());
+    let head = send_dir_request(disabled, "HEAD", "/", &[]).await;
+    assert_eq!(header(&head, "etag"), None);
+    assert!(server("a").etag_namespace("  ").build().await.is_err());
+}
+
+#[tokio::test]
+async fn immutable_cache_requires_a_verified_public_asset() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("assets")).unwrap();
+    let data = b"sample";
+    let digest = format!("{:x}", Sha256::digest(data));
+    let image = format!("assets/home.{digest}.png");
+    let script = format!("assets/main-{digest}.js");
+    let ordinary = [
+        "assets/home.png".to_owned(),
+        format!("assets/home.{}.png", &digest[..8]),
+        format!("assets/home.{}.png", "0".repeat(64)),
+        format!("assets/index.{digest}.html"),
+        format!("assets/sw.{digest}.js"),
+        format!("assets/service-worker.{digest}.js"),
+        format!("home.{digest}.png"),
+    ];
+    for name in ordinary.iter().chain([&image, &script]) {
+        std::fs::write(root.path().join(name), data).unwrap();
+    }
+    let builder = || {
+        DirServer::builder()
+            .id("web")
+            .root_path(root.path())
+            .immutable_assets(true)
+            .cache_control("no-cache")
+    };
+    let server = Arc::new(builder().etag_namespace("a").build().await.unwrap());
+    for name in [&image, &script] {
+        let path = format!("/{name}");
+        let first = send_dir_request(server.clone(), "GET", &path, &[]).await;
+        let tag = header(&first, "etag").unwrap().to_owned();
+        assert_eq!(first.headers()[CACHE_CONTROL], IMMUTABLE);
+        assert_eq!(body_of(first).await, data);
+        let range = send_dir_request(
+            server.clone(),
+            "GET",
+            &path,
+            &[("range", "bytes=1-3".into())],
+        )
+        .await;
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range.headers()[CACHE_CONTROL], IMMUTABLE);
+        assert_eq!(body_of(range).await, b"amp");
+        let hit = send_dir_request(server.clone(), "HEAD", &path, &[("if-none-match", tag)]).await;
+        assert_eq!(hit.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(hit.headers()[CACHE_CONTROL], IMMUTABLE);
+        assert_eq!(
+            header(&hit, "vary"),
+            (name == &script).then_some("Service-Worker, Sec-Fetch-Dest")
+        );
+    }
+    for name in ordinary {
+        let response = send_dir_request(server.clone(), "GET", &format!("/{name}"), &[]).await;
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache", "{name}");
+        assert_eq!(body_of(response).await, data);
+    }
+    for worker in [("service-worker", "script"), ("sec-fetch-dest", "worker")] {
+        let response = send_dir_request(
+            server.clone(),
+            "GET",
+            &format!("/{script}"),
+            &[(worker.0, worker.1.to_owned())],
+        )
+        .await;
+        assert_eq!(response.headers()[VARY], "Service-Worker, Sec-Fetch-Dest");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
+    }
+    for (config, policy) in [
+        (builder(), "no-cache"),
+        (
+            builder()
+                .etag_namespace("a")
+                .cache_control("private, no-cache"),
+            "private, no-cache",
+        ),
+        (
+            builder().etag_namespace("a").cache_control("no-store"),
+            "no-store",
+        ),
+    ] {
+        let dir = Arc::new(config.build().await.unwrap());
+        let response = send_dir_request(dir, "GET", &format!("/{image}"), &[]).await;
+        assert_eq!(response.headers()[CACHE_CONTROL], policy);
     }
 }
 
@@ -640,8 +803,7 @@ async fn test_autoindex_links_resolve_to_listed_entries() {
             assert!(sub_html.contains("Index of /sub dir/"), "{sub_html}");
             let sub_hrefs = listing_hrefs(&sub_html);
             assert_eq!(sub_hrefs, vec!["./inner.txt".to_string()]);
-            let resp =
-                send_dir_request(server.clone(), "GET", "/sub%20dir/inner.txt", &[]).await;
+            let resp = send_dir_request(server.clone(), "GET", "/sub%20dir/inner.txt", &[]).await;
             assert_eq!(body_of(resp).await, b"inner");
         } else {
             bodies.push(body);

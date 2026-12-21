@@ -8,14 +8,18 @@ use hyper::body::{Bytes, Frame};
 use hyper::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED,
-    LOCATION, RANGE,
+    LOCATION, RANGE, VARY,
 };
 use log::{debug, info, warn};
 use percent_encoding::{percent_decode_str, AsciiSet, CONTROLS};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::{Mutex, OnceCell};
 
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b' ')
@@ -38,6 +42,9 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
 /// Read buffer behind a file body stream. Memory per response is bounded by
 /// this, whatever the file or range size.
 const STREAM_BUFFER_SIZE: usize = 64 * 1024;
+static IMMUTABLE: HeaderValue = HeaderValue::from_static("public, max-age=31536000, immutable");
+
+type AssetChecks = Mutex<HashMap<PathBuf, Arc<OnceCell<bool>>>>;
 
 /// DirServer Builder for fluent configuration
 pub struct DirServerBuilder {
@@ -49,6 +56,8 @@ pub struct DirServerBuilder {
     base_url: Option<String>,
     autoindex: bool,
     etag: Option<bool>,
+    etag_namespace: Option<String>,
+    immutable_assets: bool,
     if_modified_since: Option<String>,
     cache_policy: Option<String>,
     html_cache_control: Option<String>,
@@ -183,6 +192,19 @@ impl DirServerBuilder {
         self
     }
 
+    /// Identifies an immutable directory snapshot. Change this value whenever
+    /// any file in the directory changes, including same-size replacements.
+    pub fn etag_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.etag_namespace = Some(namespace.into());
+        self
+    }
+
+    /// Allow long-lived public caching for verified SHA-256 asset URLs.
+    pub fn immutable_assets(mut self, enabled: bool) -> Self {
+        self.immutable_assets = enabled;
+        self
+    }
+
     pub fn if_modified_since(mut self, mode: impl Into<String>) -> Self {
         self.if_modified_since = Some(mode.into());
         self
@@ -223,6 +245,8 @@ pub struct DirServer {
     base_segments: Vec<OsString>,
     autoindex: bool,
     etag: bool,
+    etag_namespace: Option<String>,
+    asset_checks: Option<AssetChecks>,
     if_modified_since: IfModifiedSinceMode,
     cache_policy: CachePolicy,
 }
@@ -238,6 +262,8 @@ impl DirServer {
             base_url: None,
             autoindex: false,
             etag: None,
+            etag_namespace: None,
+            immutable_assets: false,
             if_modified_since: None,
             cache_policy: None,
             html_cache_control: None,
@@ -298,6 +324,16 @@ impl DirServer {
             .index_file
             .unwrap_or_else(|| "index.html".to_string());
         let etag = builder.etag.unwrap_or(true);
+        if builder
+            .etag_namespace
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.contains('\0'))
+        {
+            return Err(server_err!(
+                ServerErrorCode::InvalidConfig,
+                "etag_namespace must identify an immutable directory"
+            ));
+        }
         let if_modified_since = match builder.if_modified_since {
             Some(mode) => IfModifiedSinceMode::parse(mode.as_str()).ok_or_else(|| {
                 server_err!(
@@ -324,6 +360,9 @@ impl DirServer {
         if let Some(value) = builder.cache_control {
             cache_policy.other = Some(Self::parse_cache_control("cache_control", value)?);
         }
+        let immutable_assets = builder.immutable_assets
+            && builder.etag_namespace.is_some()
+            && cache_policy.other.as_ref().is_none_or(|v| v == "no-cache");
         let fallback_file = if let Some(fallback_file) = builder.fallback_file {
             let fallback_path = Path::new(&fallback_file);
             if fallback_path.is_absolute() {
@@ -370,6 +409,8 @@ impl DirServer {
             base_segments,
             autoindex: builder.autoindex,
             etag,
+            etag_namespace: builder.etag_namespace,
+            asset_checks: immutable_assets.then(AssetChecks::default),
             if_modified_since,
             cache_policy,
         })
@@ -629,6 +670,89 @@ impl DirServer {
         ))
     }
 
+    fn file_etag(&self, path: &Path, size: u64, modified: Option<SystemTime>) -> Option<String> {
+        if !self.etag {
+            return None;
+        }
+        let Some(namespace) = &self.etag_namespace else {
+            return Self::build_etag(size, modified);
+        };
+        let relative = path.strip_prefix(&self.root_dir).ok()?;
+        let mut hash = Sha256::new();
+        hash.update(namespace.as_bytes());
+        for part in relative.iter() {
+            hash.update([0]);
+            hash.update(part.as_encoded_bytes());
+        }
+        Some(format!("W/\"{:x}-{size:x}\"", hash.finalize()))
+    }
+
+    fn asset_digest<'a>(&self, path: &'a Path) -> Option<&'a str> {
+        let path = path
+            .strip_prefix(&self.root_dir)
+            .ok()?
+            .strip_prefix("assets")
+            .ok()?;
+        let (stem, ext) = path.file_name()?.to_str()?.rsplit_once('.')?;
+        let (name, digest) = stem.rsplit_once(['.', '-'])?;
+        if name.is_empty()
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return None;
+        }
+        match ext {
+            "js" | "mjs" => {
+                let name = name.to_ascii_lowercase();
+                if name.contains("worker") || name == "sw" {
+                    return None;
+                }
+            }
+            "css" | "wasm" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "woff"
+            | "woff2" | "ttf" | "otf" | "mp3" | "ogg" | "mp4" | "webm" => {}
+            _ => return None,
+        }
+        Some(digest)
+    }
+
+    async fn digest_matches(file: &mut tokio::fs::File, expected: &str) -> std::io::Result<bool> {
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; STREAM_BUFFER_SIZE];
+        loop {
+            let n = file.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        file.rewind().await?;
+        Ok(format!("{:x}", hash.finalize()) == expected)
+    }
+
+    async fn verified_asset(&self, file: &mut tokio::fs::File, path: &Path) -> ServerResult<bool> {
+        let Some(checks) = &self.asset_checks else {
+            return Ok(false);
+        };
+        let Some(digest) = self.asset_digest(path) else {
+            return Ok(false);
+        };
+        // Only canonical files in this immutable snapshot can populate the map.
+        // Concurrent requests share the first check without locking other assets.
+        let check = checks
+            .lock()
+            .await
+            .entry(path.to_owned())
+            .or_default()
+            .clone();
+        check
+            .get_or_try_init(|| Self::digest_matches(file, digest))
+            .await
+            .copied()
+            .map_err(|e| server_err!(ServerErrorCode::IOError, "Failed to verify asset: {}", e))
+    }
+
     fn empty_body() -> BoxBody<Bytes, ServerError> {
         Full::new(Bytes::new()).map_err(|e| match e {}).boxed()
     }
@@ -660,11 +784,11 @@ impl DirServer {
     fn with_representation_headers(
         &self,
         mut builder: http::response::Builder,
-        is_html: bool,
+        cache_control: Option<&HeaderValue>,
         etag: Option<&str>,
         last_modified: Option<SystemTime>,
     ) -> http::response::Builder {
-        if let Some(cache_control) = self.cache_policy.header_value(is_html) {
+        if let Some(cache_control) = cache_control {
             builder = builder.header(CACHE_CONTROL, cache_control.clone());
         }
         if let Some(etag) = etag {
@@ -685,7 +809,7 @@ impl DirServer {
         mime_path: &Path,
         req: &http::Request<BoxBody<Bytes, ServerError>>,
     ) -> ServerResult<http::Response<BoxBody<Bytes, ServerError>>> {
-        let file = match tokio::fs::File::open(&file_path).await {
+        let mut file = match tokio::fs::File::open(file_path).await {
             Ok(file) => file,
             Err(e) => {
                 warn!("Failed to open file: {:?}, error: {}", file_path, e);
@@ -722,12 +846,28 @@ impl DirServer {
         let last_modified = file_meta
             .modified()
             .ok()
-            .filter(|mtime| *mtime > UNIX_EPOCH);
-        let etag = if self.etag {
-            Self::build_etag(file_size, last_modified)
-        } else {
-            None
-        };
+            .filter(|mtime| self.etag_namespace.is_none() && *mtime > UNIX_EPOCH);
+        let etag = self.file_etag(file_path, file_size, last_modified);
+        let mut response = http::Response::builder();
+        let mut cache_control = self.cache_policy.header_value(is_html);
+        if !is_html && file_path == mime_path && self.verified_asset(&mut file, file_path).await? {
+            let script = matches!(
+                file_path.extension().and_then(OsStr::to_str),
+                Some("js" | "mjs")
+            );
+            if script {
+                response = response.header(VARY, "Service-Worker, Sec-Fetch-Dest");
+            }
+            let worker = req.headers().contains_key("service-worker")
+                || req
+                    .headers()
+                    .get("sec-fetch-dest")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|dest| dest.ends_with("worker"));
+            if !script || !worker {
+                cache_control = Some(&IMMUTABLE);
+            }
+        }
 
         match self.evaluate_preconditions(req.headers(), etag.as_deref(), last_modified) {
             Precondition::Proceed => {}
@@ -738,8 +878,8 @@ impl DirServer {
             Precondition::NotModified => {
                 return self
                     .with_representation_headers(
-                        http::Response::builder().status(StatusCode::NOT_MODIFIED),
-                        is_html,
+                        response.status(StatusCode::NOT_MODIFIED),
+                        cache_control,
                         etag.as_deref(),
                         last_modified,
                     )
@@ -764,7 +904,7 @@ impl DirServer {
             _ => RangeSelection::Full,
         };
 
-        let mut response_builder = http::Response::builder().header(ACCEPT_RANGES, "bytes");
+        let mut response_builder = response.header(ACCEPT_RANGES, "bytes");
         let (status, start, content_length) = match range {
             RangeSelection::Full => (StatusCode::OK, 0, file_size),
             RangeSelection::Partial(start, end) => {
@@ -801,7 +941,7 @@ impl DirServer {
                 .status(status)
                 .header(CONTENT_TYPE, mime_type.as_ref())
                 .header(CONTENT_LENGTH, content_length),
-            is_html,
+            cache_control,
             etag.as_deref(),
             last_modified,
         )
