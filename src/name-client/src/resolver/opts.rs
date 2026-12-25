@@ -106,7 +106,8 @@ pub struct Receipt {
     pub recorded_at: MonoInstant,
 }
 
-/// 本轮诊断:策略拒绝、超时等未回答记录。
+/// 本轮诊断:策略拒绝、超时、来源或 locker 请求失败、退避中等未回答记录。没有选出文档时,
+/// 调用方用它区分“都答了没有”和“有来源没问到”。
 #[derive(Debug, Clone)]
 pub struct Unanswered {
     pub source: SourceRef,

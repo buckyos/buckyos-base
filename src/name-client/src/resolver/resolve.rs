@@ -244,8 +244,9 @@ impl NameClient {
         select_or_error(&result, &revision)
     }
 
-    /// `doc_type = None` 的归一(TODO D4):路径型对象 → `did-object`;其余由该
-    /// method 的 authority 决定;无法确定时按旧默认 `zone` 并把 warn 写入 reasons。
+    /// `doc_type = None` 的归一(TODO D4):路径型对象 → `did-object`;其余与文档查询
+    /// 同序,Zone locker 持有这个名字时由它决定,否则由该 method 的 authority 决定;
+    /// 无法确定时按旧默认 `zone` 并把 warn 写入 reasons。
     pub async fn resolve_doc_type(
         &self,
         did: &DID,
@@ -257,6 +258,14 @@ impl NameClient {
         }
         if did.id.contains(':') {
             return Ok((DidDocType::DidObject, Vec::new()));
+        }
+        if opts.allow_zone_lock() && !self.is_zone_locker_bypassed(did) {
+            if let Some(zone) = self.zone_locker_snapshot() {
+                opts.budget().check()?;
+                if let Some(DefaultDocType::Known { doc_type, reasons }) = zone.default_doc_type(did, opts).await {
+                    return Ok((doc_type, reasons));
+                }
+            }
         }
         if let Some(authority) = self.registry.authority(&did.method) {
             opts.budget().check()?;
@@ -782,6 +791,7 @@ impl NameClient {
         opts.budget().check()?;
         opts.record_query_answer(sref, did, doc_type, &revision.cache_key(), &answer);
         if answer.failure {
+            opts.record_unanswered(sref, Operation::Document, answer.reason_text());
             self.backoff.record_failure(backoff_key.clone());
             if self.throttle.should_log(&backoff_key) {
                 warn!(

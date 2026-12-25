@@ -9,7 +9,7 @@ use super::http_doc::{
 };
 use super::opts::ResolveOpts;
 use super::revision::Revision;
-use super::source::{DefaultDocType, Source, SourceAnswer, SourceRef};
+use super::source::{DefaultDocType, Operation, Source, SourceAnswer, SourceRef};
 use async_trait::async_trait;
 use log::debug;
 use name_lib::{DidDocType, DID};
@@ -57,14 +57,19 @@ impl ZoneLocker {
     async fn query(
         &self,
         did: &DID,
-        doc_type: &DidDocType,
+        doc_type: Option<&DidDocType>,
         revision: &Revision,
         opts: &ResolveOpts,
     ) -> SourceAnswer {
         let sref = self.source_ref();
-        let url = match resolver_api_url(&self.config.endpoint, did, Some(doc_type), revision) {
+        // locker 不可达仍是 Unknown(继续向后查),但要留下记录:没问到不等于没有。
+        let not_asked = |reason: String| {
+            opts.record_unanswered(&sref, Operation::Document, reason.clone());
+            SourceAnswer::unknown(sref.clone(), reason, false)
+        };
+        let url = match resolver_api_url(&self.config.endpoint, did, doc_type, revision) {
             Ok(url) => url,
-            Err(err) => return SourceAnswer::unknown(sref, err.to_string(), false),
+            Err(err) => return SourceAnswer::unknown(sref.clone(), err.to_string(), false),
         };
         let budget = opts.budget();
         let timeout = budget.step_cap(self.config.request_timeout.min(opts.request_timeout));
@@ -80,15 +85,19 @@ impl ZoneLocker {
         let response = match budget.run(timeout, request.send()).await {
             Ok(Ok(response)) => response,
             Ok(Err(err)) => {
-                return SourceAnswer::unknown(sref, format!("zone locker {} unreachable: {}", self.config.endpoint, err), false);
+                return not_asked(format!("zone locker {} unreachable: {}", self.config.endpoint, err));
             }
-            Err(err) => return SourceAnswer::unknown(sref, err.into_ns_error().to_string(), false),
+            Err(err) => return not_asked(err.into_ns_error().to_string()),
         };
         let parts = match read_response(response, budget).await {
             Ok(parts) => parts,
-            Err(err) => return SourceAnswer::unknown(sref, format!("zone locker read failed: {}", err), false),
+            Err(err) => return not_asked(format!("zone locker read failed: {}", err)),
         };
-        let mut answer = document_answer_from_http(&parts, &sref, did, doc_type, revision, false);
+        let requested = doc_type.cloned().unwrap_or_else(|| DidDocType::custom("*"));
+        let mut answer = document_answer_from_http(&parts, &sref, did, &requested, revision, false);
+        if answer.failure {
+            opts.record_unanswered(&sref, Operation::Document, answer.reason_text());
+        }
         // locker 回答不进普通来源缓存。
         answer.cacheable = false;
         answer.failure = false;
@@ -117,10 +126,13 @@ impl Source for ZoneLocker {
         revision: &Revision,
         opts: &ResolveOpts,
     ) -> SourceAnswer {
-        self.query(did, doc_type, revision, opts).await
+        self.query(did, Some(doc_type), revision, opts).await
     }
 
-    async fn default_doc_type(&self, _did: &DID, _opts: &ResolveOpts) -> Option<DefaultDocType> {
-        None
+    /// 不带 `type` 询问:Zone 持有这个名字的文档时,由它给出实际类型;没有文档时没有意见。
+    async fn default_doc_type(&self, did: &DID, opts: &ResolveOpts) -> Option<DefaultDocType> {
+        let answer = self.query(did, None, &Revision::current(), opts).await;
+        answer.body.as_ref()?;
+        DefaultDocType::from_answer(&answer)
     }
 }

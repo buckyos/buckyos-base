@@ -4,7 +4,7 @@
 
 use crate::resolver::{
     accept_header, document_answer_from_http, read_response, resolver_api_url, DefaultDocType,
-    ParsedDocument, ResolveOpts, Revision, Source, SourceAnswer, SourceRef, SourceTier,
+    ResolveOpts, Revision, Source, SourceAnswer, SourceRef, SourceTier,
 };
 use async_trait::async_trait;
 use log::debug;
@@ -132,30 +132,6 @@ impl Source for BaseHttpProvider {
                 reasons: Vec::new(),
             });
         }
-        let answer = self.fetch(did, None, &Revision::current(), opts).await;
-        if let Some(reason) = answer.reason.as_ref() {
-            if reason.contains("ambiguousDocType") {
-                return Some(DefaultDocType::Ambiguous(reason.clone()));
-            }
-        }
-        if let Some(info) = answer.publish_info.as_ref() {
-            if !matches!(info.doc_type, DidDocType::Custom(ref c) if c == "*") {
-                return Some(DefaultDocType::Known {
-                    doc_type: info.doc_type.clone(),
-                    reasons: Vec::new(),
-                });
-            }
-        }
-        if let Some(body) = answer.body.as_ref() {
-            if let Ok(parsed) = ParsedDocument::parse(body) {
-                if let Some(doc_type) = parsed.doc_type {
-                    return Some(DefaultDocType::Known {
-                        doc_type,
-                        reasons: Vec::new(),
-                    });
-                }
-            }
-        }
-        None
+        DefaultDocType::from_answer(&self.fetch(did, None, &Revision::current(), opts).await)
     }
 }

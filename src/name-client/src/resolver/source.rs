@@ -291,6 +291,28 @@ pub enum DefaultDocType {
     Ambiguous(String),
 }
 
+impl DefaultDocType {
+    /// 不带 `type` 的 resolver 回答给出的实际类型:先看 `buckyos.docType`,再看文档内容;
+    /// `400 ambiguousDocType` 归一为 Ambiguous。
+    pub fn from_answer(answer: &SourceAnswer) -> Option<Self> {
+        if let Some(reason) = answer.reason.as_ref() {
+            if reason.contains("ambiguousDocType") {
+                return Some(Self::Ambiguous(reason.clone()));
+            }
+        }
+        let declared = answer
+            .publish_info
+            .as_ref()
+            .map(|info| info.doc_type.clone())
+            .filter(|doc_type| doc_type.as_str() != "*");
+        let doc_type = declared.or_else(|| {
+            let body = answer.body.as_ref()?;
+            ParsedDocument::parse(body).ok()?.doc_type
+        })?;
+        Some(Self::Known { doc_type, reasons: Vec::new() })
+    }
+}
+
 /// 普通来源 / locker 的统一接口。实现接收并执行 `opts`,包含内部解析、每一跳的
 /// 传输门禁与剩余预算;不支持传递限制的实现在受限路径必须返回 Unknown(不可缓存)。
 #[async_trait]

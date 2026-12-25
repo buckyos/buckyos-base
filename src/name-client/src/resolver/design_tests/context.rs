@@ -317,6 +317,123 @@ async fn t11_ambiguity_warning_and_actual_type_are_reported() {
     assert_eq!(doc_type, DidDocType::DidObject);
 }
 
+/// 按 zone-resolver-server 的行为回答一个只有 Agent 文档的名字:不带类型和 `type=zone` 都给
+/// 这份文档并标 `docType: agent`,`type=agent` 相同,其它类型 missing,版本查询一律 501。
+async fn agent_zone_locker(doc: &EncodedDocument) -> LocalHttp {
+    let body = json_value(doc);
+    let hash = rev(doc).hash;
+    LocalHttp::start(move |request| {
+        let target = request.split_whitespace().nth(1).unwrap_or_default().to_string();
+        if target.contains("versionId=") || target.contains("versionTime=") {
+            return (501, String::new());
+        }
+        let selector = target.split_once("type=").map(|(_, doc_type)| doc_type.to_string());
+        let (status, envelope) = match selector.as_deref() {
+            None | Some("zone") | Some("agent") => (200, serde_json::json!({
+                "didResolutionMetadata": {"contentType": "application/did+ld+json"},
+                "didDocument": body,
+                "didDocumentMetadata": {"buckyos": {
+                    "docType": "agent", "documentStatus": "active",
+                    "documentVersion": body["iat"], "docHash": format!("sha256:{hash}"), "latestIat": body["iat"],
+                }},
+            })),
+            Some(other) => (404, serde_json::json!({
+                "didResolutionMetadata": {"error": "notFound"},
+                "didDocument": null,
+                "didDocumentMetadata": {"buckyos": {"docType": other, "documentStatus": "missing"}},
+            })),
+        };
+        (status, envelope.to_string())
+    })
+    .await
+}
+
+/// T11(buckyos#947):未指定类型时与文档查询同序,Zone locker 持有这个名字就由它给出实际类型,
+/// 不归一成 `zone`,也不用问 authority 和历史版本;显式类型仍要核对。
+#[tokio::test]
+async fn t11_zone_locker_names_the_default_type() {
+    let fx = Fx::new();
+    let agent = DID::new("bns", "jarvis");
+    let doc = generic_json(&agent, fx.at(100), fx.at(EXP), "jarvis-agent");
+    let locker = agent_zone_locker(&doc).await;
+    fx.client.set_zone_locker_endpoint(locker.url());
+
+    let result = fx.client.resolve_did_ex(&agent, None, Revision::current(), fx.opts()).await.unwrap();
+    assert_eq!(result.requested_doc_type, None);
+    assert_eq!(result.doc_type, DidDocType::custom("agent"));
+    assert!(result.locked);
+    assert_eq!(result.select(&Revision::current()).expect(&result.reason()).revision, rev(&doc));
+    assert_eq!(fx.authority.call_count(), 0);
+    let requests = locker.requests();
+    assert!(requests.iter().all(|r| !r.contains("versionId") && !r.contains("type=zone")), "{requests:?}");
+    let first = requests[0].split_whitespace().nth(1).unwrap();
+    assert!(!first.contains("type="), "the default type is asked without a type: {first}");
+
+    let as_zone = fx.client.resolve_did_ex(&agent, Some(zone()), Revision::current(), fx.opts()).await.unwrap();
+    assert!(as_zone.select(&Revision::current()).is_none(), "an agent document does not answer an explicit zone request");
+
+    // 不问 Zone locker 的请求,默认类型也不能取自它。
+    let asked = locker.requests().len();
+    let (doc_type, _) = fx
+        .client
+        .resolve_doc_type(&agent, None, &fx.client.normalize_opts(fx.opts().without_zone_lock()))
+        .await
+        .unwrap();
+    assert_eq!(doc_type, DidDocType::Zone);
+    assert_eq!(locker.requests().len(), asked);
+}
+
+/// T11:Zone locker 没有文档(missing / 没有意见 / 不可达)时,默认类型仍由 authority 决定。
+#[tokio::test]
+async fn t11_without_a_zone_document_the_authority_names_the_default_type() {
+    let missing = serde_json::json!({"didDocumentMetadata": {"buckyos": {"docType": "zone", "documentStatus": "missing"}}});
+    for reply in [Some((404, missing.to_string())), Some((404, String::new())), Some((500, String::new())), None] {
+        let fx = Fx::new();
+        fx.authority.set_default_type(Some(DefaultDocType::Known { doc_type: DidDocType::Device, reasons: Vec::new() }));
+        let described = format!("{reply:?}");
+        let locker = match reply {
+            Some(reply) => {
+                let locker = LocalHttp::start(move |_| reply.clone()).await;
+                fx.client.set_zone_locker_endpoint(locker.url());
+                Some(locker)
+            }
+            None => {
+                fx.client.set_zone_locker_endpoint("http://127.0.0.1:1");
+                None
+            }
+        };
+        let opts = fx.client.normalize_opts(fx.opts());
+        let (doc_type, _) = fx.client.resolve_doc_type(&bob(), None, &opts).await.unwrap();
+        assert_eq!(doc_type, DidDocType::Device, "{described}");
+        drop(locker);
+    }
+}
+
+/// 没有选出文档时,本轮记录区分“来源都答了没有”与“有来源没问到”(buckyos#947)。
+#[tokio::test]
+async fn t11_unanswered_records_tell_absence_from_failure() {
+    let bob = bob();
+    for (authority, locker_status, settled) in [
+        (no_answer("HTTP 404"), Some(404), true),
+        (failure("HTTP 502"), Some(404), false),
+        (no_answer("HTTP 404"), Some(500), false),
+        (no_answer("HTTP 404"), None, false),
+    ] {
+        let fx = Fx::new();
+        fx.authority.script(&bob, None, None, vec![Step::Answer(authority)]);
+        let locker = LocalHttp::start(move |_| (locker_status.unwrap_or(404), String::new())).await;
+        fx.client.set_zone_locker_endpoint(if locker_status.is_some() { locker.url() } else { "http://127.0.0.1:1".into() });
+        // 第二次命中失败退避,也没有问到。
+        for round in 1..=2 {
+            let opts = fx.opts().normalize(Duration::from_secs(5));
+            let result = fx.client.resolve_did_ex(&bob, Some(zone()), Revision::current(), opts.clone()).await.unwrap();
+            assert!(result.select(&Revision::current()).is_none());
+            let unanswered = opts.receipts().unanswered();
+            assert_eq!(unanswered.is_empty(), settled, "locker {locker_status:?} round {round}: {unanswered:?}");
+        }
+    }
+}
+
 /// T11:显式请求的类型不能被错误类型的响应"偷偷改成功"。
 #[tokio::test]
 async fn t11_wrong_type_response_does_not_satisfy_an_explicit_request() {

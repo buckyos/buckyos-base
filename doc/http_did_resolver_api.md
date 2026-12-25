@@ -73,7 +73,7 @@ Accept: application/did-resolution
 | 参数 | 含义 |
 | --- | --- |
 | `{did}` | 完整 DID 字符串（如 `did:bns:waterflier`），内部 `:` 不做 percent-encode |
-| `type` | doc_type。`name-client` **总是显式发送**（`None` 已在客户端按 method 规则归一，见 TODO D4）。缺省时 resolver 按自己的 method 默认规则选择，并在 `buckyos.docType` 返回实际类型；无法唯一确定时返回 `400` + `error: "ambiguousDocType"`。不再约定“缺省 = zone” |
+| `type` | doc_type。`name-client` 取文档时**总是显式发送**；调用方未指定类型时，先用一次不带 `type` 的查询取得实际类型（TODO D4）。缺省时 resolver 按自己的 method 默认规则选择，并在 `buckyos.docType` 返回实际类型；无法唯一确定时返回 `400` + `error: "ambiguousDocType"`。不再约定“缺省 = zone” |
 | `versionId` | exact 查询：询问 iat 等于该值的版本是否已发布及其 hash。见 §7 |
 | `versionTime` | closest 查询：已发布版本中 `iat` **严格小于**该值的最高版本。见 §7。注意与 W3C DID Resolution 的 `versionTime`（`iat <= T`）语义不同，本 binding 固定为严格早于 |
 
@@ -285,7 +285,8 @@ zone-resolver-server 用同一套 `/1.0/identifiers/{did}` 信封回答（含 §
 | `BuckyOS-Resolve-No-Zone-Lock: 1` | 服务端自己向外 resolve 时不得再选择 Zone locker（防自选）；它不证明底层传输无回流 |
 
 服务端回答中 `checkedAt` / `validUntil` 必填，并可附 Zone 自身快照序号。客户端对 Zone locker 的 Unknown / 未覆盖继续向后查，
-显式 `missing` / `invalid` / `revoked` 是强制回答。
+显式 `missing` / `invalid` / `revoked` 是强制回答。调用方未指定类型时，客户端先不带 `type` 询问 Zone locker，回答带文档时采用其 `docType`；
+因此服务端必须在 `docType` 中填写文档的实际类型。
 
 ## 10. 未决问题
 

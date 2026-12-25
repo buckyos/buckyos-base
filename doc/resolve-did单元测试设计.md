@@ -198,6 +198,7 @@
 | 根 `did:bns:alice` 仅 active device | None 归一为 device，不落入 zone 缓存 |
 | BNS 多 active 类型不含 zone／含 zone | 前者 ambiguity；后者选择 zone 并记录 warn |
 | 根 did:web 默认文档实际为 owner | 记录 requested=None、actual=owner；不写入 zone 槽 |
+| Zone locker 持有 Agent 文档，未指定类型／显式 zone | 前者归一为 agent 并选中，不问 authority 和历史版本；后者不接受 Agent 文档 |
 
 **步骤与断言**：先显式 zone 查询预热，再请求 None／路径默认；反序再执行。相同实际类型可共享材料，不同实际类型不能串用；错误类型响应不能把显式请求偷偷改成成功。Object DID 不因 type selector 改变。兼容 provider 的 API／旧静态文件路由只按已知配置使用，禁止无限追加后缀试探。
 
@@ -370,7 +371,7 @@ cargo test -p name-client --test resolve_did_scenarios
 | T08 | `t08_invalid_is_a_scoped_answer`、`t08_revoked_survives_unknowns_history_and_restart`（含跨 scope、重启）、`t08_tombstone_covers_every_type_until_a_new_current_answer`、`t08_removing_bodies_keeps_negative_facts` |
 | T09 | `t09_reused_normalized_opts_do_not_reuse_previous_receipts`、`t09_admission_needs_a_matching_receipt_from_this_round` |
 | T10 | `t10_locker_changes_selection_but_not_the_verified_input`、`t10_negative_lock_is_forced_and_unlock_leaves_no_simulated_facts`、`t10_no_request_has_two_network_meanings`（本地 HTTP 替身充当 Zone locker） |
-| T11 | `t11_location_table`、`t11_default_type_is_normalized_before_the_cache_key`、`t11_ambiguity_warning_and_actual_type_are_reported`、`t11_wrong_type_response_does_not_satisfy_an_explicit_request`、`legacy_static_routes_follow_configuration_only` |
+| T11 | `t11_location_table`、`t11_default_type_is_normalized_before_the_cache_key`、`t11_ambiguity_warning_and_actual_type_are_reported`、`t11_zone_locker_names_the_default_type`、`t11_without_a_zone_document_the_authority_names_the_default_type`、`t11_unanswered_records_tell_absence_from_failure`、`t11_wrong_type_response_does_not_satisfy_an_explicit_request`、`legacy_static_routes_follow_configuration_only` |
 | T12 | `t12_business_body_does_not_conflict_with_the_card`、`t12_malformed_declared_document_is_rejected_even_with_a_card`、`t12_valid_body_with_corrupt_header_is_rejected`、`t12_header_length_boundary`（16 KiB-1／16 KiB／16 KiB+1）、`t12_conflicts_and_negative_states_beat_the_card`、`t12_redirect_keeps_the_object_binding`、`t12_large_bodies_are_skipped_only_when_undeclared` |
 | T13 | `t13_authority_only_keeps_cached_trust_but_cannot_fetch_it`、`t13_independent_control_plane_is_never_merged_with_default_tasks`、`t13_policy_refusal_and_allowed_request_do_not_pollute_each_other`、`t13_merge_key_fields_each_separate_tasks` |
 | T14 | `t14_creator_cancel_keeps_joined_waiters_alive`、`t14_dropped_waiters_release_membership_and_last_one_cancels_the_task`、`t14_first_creation_race_yields_a_single_task`（多线程运行时 + 屏障钩子）、`t14_joiners_do_not_extend_the_shared_task_deadline` |
