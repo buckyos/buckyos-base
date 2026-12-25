@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use buckyos_kit::buckyos_get_unix_timestamp;
 use hickory_resolver::config::*;
+use hickory_resolver::lookup_ip::LookupIp;
 use hickory_resolver::name_server::TokioConnectionProvider;
 use hickory_resolver::proto::rr::{RData, RecordType as HickoryRecordType};
 use hickory_resolver::proto::xfer::Protocol;
@@ -173,18 +174,16 @@ impl NsProvider for DnsProvider {
             }
             RecordType::A | RecordType::AAAA => {
                 debug!("dns query ip: {}", name);
-                let response = resolver.lookup_ip(name).await;
-                if response.is_err() {
-                    return Err(NSError::Failed(format!(
-                        "lookup ip failed! {}",
-                        response.err().unwrap()
-                    )));
+                let response = if record_type == Some(RecordType::AAAA) {
+                    resolver
+                        .lookup(name, HickoryRecordType::AAAA)
+                        .await
+                        .map(LookupIp::from)
+                } else {
+                    resolver.lookup_ip(name).await
                 }
-                let response = response.unwrap();
-                let mut addrs = Vec::new();
-                for ip in response.iter() {
-                    addrs.push(ip);
-                }
+                .map_err(|err| NSError::Failed(format!("lookup ip failed! {err}")))?;
+                let addrs = response.iter().collect();
                 let ttl = response
                     .as_lookup()
                     .record_iter()
@@ -348,6 +347,65 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(protocols.contains(&Protocol::Udp));
         assert!(protocols.contains(&Protocol::Tcp));
+    }
+
+    #[tokio::test]
+    async fn explicit_aaaa_query_uses_ipv6_even_when_a_exists() {
+        use hickory_resolver::proto::op::{Message, MessageType};
+        use hickory_resolver::proto::rr::{rdata, Record};
+        use tokio::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resolver = crate::NameQuery::new();
+        let provider = DnsProvider::new(Some(socket.local_addr().unwrap().to_string()));
+        resolver.add_dns_provider(Box::new(provider)).await;
+        let dual = "dual-stack.example.org.";
+        for (host, kind, expected) in [
+            (dual, None, Some(("192.0.2.1", 60))),
+            (dual, Some(RecordType::A), Some(("192.0.2.1", 60))),
+            (dual, Some(RecordType::AAAA), Some(("2001:db8::1", 120))),
+            ("ipv4-only.example.org.", Some(RecordType::AAAA), None),
+        ] {
+            let respond = async {
+                let mut buffer = [0u8; 2048];
+                let (len, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                let mut message = Message::from_vec(&buffer[..len]).unwrap();
+                let query = message.queries()[0].clone();
+                let answer = match query.query_type() {
+                    HickoryRecordType::A => {
+                        Some((RData::A(rdata::A("192.0.2.1".parse().unwrap())), 60))
+                    }
+                    HickoryRecordType::AAAA if host == dual => Some((
+                        RData::AAAA(rdata::AAAA("2001:db8::1".parse().unwrap())),
+                        120,
+                    )),
+                    HickoryRecordType::AAAA => None,
+                    other => panic!("unexpected DNS query: {other}"),
+                };
+                message
+                    .set_message_type(MessageType::Response)
+                    .set_recursion_available(true);
+                if let Some((data, ttl)) = answer {
+                    message.add_answer(Record::from_rdata(query.name().clone(), ttl, data));
+                }
+                socket
+                    .send_to(&message.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(resolver.query(host, kind), respond)
+            })
+            .await
+            .unwrap();
+            if let Some((ip, ttl)) = expected {
+                let info = result.unwrap();
+                assert_eq!(info.address, vec![ip.parse::<IpAddr>().unwrap()]);
+                assert_eq!(info.ttl, Some(ttl));
+            } else {
+                assert!(matches!(result, Err(NSError::NotFound(_))));
+            }
+        }
     }
 
     #[tokio::test]
