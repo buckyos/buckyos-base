@@ -5,14 +5,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn run_child(test: &str) -> (tempfile::TempDir, String) {
+fn log_root(max_files: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("logs")).unwrap();
     fs::write(
         dir.path().join("logs/log_settings.cfg"),
-        "[default]\nmax_file_size = 1024\nmax_files = 10\n",
+        format!("[default]\nmax_file_size = 1024\nmax_files = {max_files}\n"),
     )
     .unwrap();
+    dir
+}
+
+fn run_child(test: &str) -> (tempfile::TempDir, String) {
+    let dir = log_root(10);
+    let stderr = run_child_in(&dir, test);
+    (dir, stderr)
+}
+
+fn run_child_in(dir: &tempfile::TempDir, test: &str) -> String {
     let stderr_path = dir.path().join("stderr");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
@@ -28,7 +38,7 @@ fn run_child(test: &str) -> (tempfile::TempDir, String) {
         if let Some(status) = child.try_wait().unwrap() {
             let stderr = fs::read_to_string(stderr_path).unwrap();
             assert!(status.success(), "child failed: {status}\n{stderr}");
-            return (dir, stderr);
+            return stderr;
         }
         if Instant::now() >= deadline {
             child.kill().unwrap();
@@ -110,7 +120,8 @@ fn fd_exhaustion_keeps_logging_and_rotation_recovers() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(entries.len(), 2, "rotation did not recover");
+    // The first record is larger than a file, so it got one of its own.
+    assert_eq!(entries.len(), 3, "rotation did not recover");
     let mut all = String::new();
     for entry in entries {
         let content = fs::read_to_string(entry.path()).unwrap();
@@ -126,5 +137,26 @@ fn fd_exhaustion_keeps_logging_and_rotation_recovers() {
             all.contains(&format!("during-exhaustion-{i}\n")),
             "missing record {i}"
         );
+    }
+}
+
+#[test]
+fn restarts_share_one_quota() {
+    if std::env::var_os("BUCKYOS_LOG_RESILIENCE_CHILD").is_some() {
+        buckyos_kit::init_logging("restart-test", true);
+        for i in 0..40 {
+            log::info!("pid {} record {i} {}", std::process::id(), "x".repeat(80));
+        }
+        std::process::exit(0);
+    }
+    let dir = log_root(2);
+    for _ in 0..5 {
+        let stderr = run_child_in(&dir, "restarts_share_one_quota");
+        assert!(!stderr.contains("Log cleanup failed"), "{stderr}");
+        let total: u64 = fs::read_dir(dir.path().join("logs/restart-test"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(total > 1024 && total <= 3 * 1024, "{total} bytes left");
     }
 }

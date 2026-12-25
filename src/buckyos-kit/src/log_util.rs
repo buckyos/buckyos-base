@@ -14,8 +14,10 @@ use std::{
 };
 
 const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::Info;
-const DEFAULT_MAX_FILE_SIZE: u64 = 200 * 1024 * 1024;
-const DEFAULT_MAX_FILES: usize = 10;
+// A service keeps up to MAX_FILE_SIZE * (MAX_FILES + 1) of logs, 300 MiB, over
+// all its restarts.
+const DEFAULT_MAX_FILE_SIZE: u64 = 50 * 1024 * 1024;
+const DEFAULT_MAX_FILES: usize = 5;
 
 static LOGGER_STATE: OnceCell<LoggingState> = OnceCell::new();
 
@@ -104,7 +106,8 @@ pub fn init_logging(app_name: &str, is_service: bool) {
 
     let writer = match RotatingWriter::new(
         log_dir.clone(),
-        format!("{}.{}", resolved_app_name, pid),
+        &resolved_app_name,
+        pid,
         settings.max_file_size,
         settings.max_files,
     ) {
