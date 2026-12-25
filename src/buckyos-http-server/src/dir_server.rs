@@ -6,7 +6,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame};
 use hyper::header::{
-    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    ACCEPT, ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED,
     LOCATION, RANGE, VARY,
 };
@@ -151,6 +151,25 @@ enum Precondition {
     Failed,
 }
 
+fn is_code_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| {
+            ["js", "mjs", "css", "wasm"]
+                .iter()
+                .any(|code| ext.eq_ignore_ascii_case(code))
+        })
+}
+
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.contains("text/html"))
+}
+
 impl DirServerBuilder {
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
@@ -172,6 +191,10 @@ impl DirServerBuilder {
         self
     }
 
+    /// Served with 200 for a path that does not exist, for the routes of a
+    /// single-page application. A missing script, style sheet or WASM module
+    /// is still 404 unless the request is for a page (`Accept: text/html`):
+    /// it belongs to another deployment, and HTML in its place cannot run.
     pub fn fallback_file(mut self, fallback_file: impl Into<String>) -> Self {
         self.fallback_file = Some(fallback_file.into());
         self
@@ -1293,7 +1316,11 @@ impl HttpServer for DirServer {
         }
 
         warn!("File not found: {:?}", file_path);
-        if let Some(fallback_file) = &self.fallback_file {
+        let fallback_file = self
+            .fallback_file
+            .as_ref()
+            .filter(|_| !is_code_path(req_path) || accepts_html(req.headers()));
+        if let Some(fallback_file) = fallback_file {
             let fallback_path = self.root_dir.join(fallback_file);
             match self.lookup(&fallback_path).await {
                 Lookup::File(path) => {

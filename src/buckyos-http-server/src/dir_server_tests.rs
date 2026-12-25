@@ -207,6 +207,62 @@ async fn test_if_none_match_returns_not_modified() {
 }
 
 #[tokio::test]
+async fn test_fallback_answers_pages_but_not_missing_code() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let root = temp_dir.path();
+    std::fs::create_dir(root.join("assets")).unwrap();
+    std::fs::write(root.join("index.html"), "<main>page</main>").unwrap();
+    std::fs::write(root.join("assets/Panel-B5NrgKt5.js"), "export {}").unwrap();
+    let server = Arc::new(
+        DirServer::builder()
+            .id("test")
+            .root_path(root)
+            .fallback_file("index.html")
+            .build()
+            .await
+            .unwrap(),
+    );
+    let script = [("accept", "*/*".to_string())];
+    let style = [("accept", "text/css,*/*;q=0.1".to_string())];
+    let page = [(
+        "accept",
+        "text/html,application/xhtml+xml,*/*;q=0.8".to_string(),
+    )];
+
+    for method in ["GET", "HEAD"] {
+        for (uri, headers) in [
+            ("/assets/Panel-DYJmpDEE.js", &script[..]),
+            ("/assets/Panel-DYJmpDEE.js?v=1", &[]),
+            ("/assets/Panel-DYJmpDEE.mjs", &script),
+            ("/assets/Panel-DYJmpDEE.css", &style),
+            ("/assets/core-DYJmpDEE.WASM", &script),
+        ] {
+            let response = send_dir_request(server.clone(), method, uri, headers).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+            assert_ne!(
+                header(&response, "content-type"),
+                Some("text/html"),
+                "{uri}"
+            );
+        }
+    }
+
+    for (uri, headers) in [
+        ("/documents/notes", &[][..]),
+        ("/homestation/did:bns:alice.example", &script),
+        ("/documents/app.js", &page),
+    ] {
+        let response = send_dir_request(server.clone(), "GET", uri, headers).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(body_of(response).await, b"<main>page</main>", "{uri}");
+    }
+
+    let response = send_dir_request(server, "GET", "/assets/Panel-B5NrgKt5.js", &script).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_of(response).await, b"export {}");
+}
+
+#[tokio::test]
 async fn test_html_revalidates_for_index_and_fallback_paths() {
     let temp_dir = tempfile::tempdir().unwrap();
     let body = b"<script src='/assets/app.js'></script>";
