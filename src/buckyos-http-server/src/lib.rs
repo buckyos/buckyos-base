@@ -435,7 +435,7 @@ async fn handle_request(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("none")
         .to_string();
-    let uri = req.uri().to_string();
+    let uri = req.uri().path().to_string();
 
     log::debug!(
         "recv http request:remote {} method {} host {} path {}",
