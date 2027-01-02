@@ -37,10 +37,9 @@ impl NameQuery {
             return Err(NSError::Failed(msg));
         }
 
-        let record_type = record_type.unwrap_or_default();
-
+        // `None` 原样交给 provider:它表示"任意地址",与只要 IPv4 的 `Some(A)` 不同。
         for provider in providers.iter() {
-            match provider.query(name, Some(record_type), None).await {
+            match provider.query(name, record_type, None).await {
                 Ok(info) => {
                     info!("Resolved {} to {:?}", name, info);
                     return Ok(info);

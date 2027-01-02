@@ -39,6 +39,10 @@ pub enum NSError {
     InvalidDID(String),
     #[error("{0} not found")]
     NotFound(String),
+    /// DNS 查询的 NODATA:名字存在,但没有所查类型的记录。名字不存在(NXDOMAIN)
+    /// 是 `NotFound`。
+    #[error("no such record: {0}")]
+    NoRecord(String),
     #[error("Disabled: {0}")]
     Disabled(String),
     #[error("decode txt record error")]
